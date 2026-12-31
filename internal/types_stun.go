@@ -14,7 +14,6 @@ const (
 	messageIntegritySize = 20
 )
 
-// nolint:unused
 const fingerPrintSize = 4
 
 // MagicCookie is the fixed value according to the rfc
@@ -27,6 +26,10 @@ type Stun struct {
 	Username   string
 	Password   string // nolint:gosec
 	Log        DebugLogger
+	// ShortTermAuth uses the password directly as the key for MESSAGE-INTEGRITY (RFC 5389 §15.4)
+	ShortTermAuth bool
+	// Fingerprint adds the FINGERPRINT attribute
+	Fingerprint bool
 }
 
 // RequestedTransport represents the requested transport
@@ -87,7 +90,8 @@ func (m MessageType) Serialize() []byte {
 
 func (m MessageType) toUint16() uint16 {
 	class := ((uint16(m.Class) & 0x02) << 7) | ((uint16(m.Class) & 0x01) << 4)
-	method := uint16(m.Method) & 0x3EEF
+	// the method bits are interleaved with the class bits
+	method := (uint16(m.Method) & 0x000F) | ((uint16(m.Method) & 0x0070) << 1) | ((uint16(m.Method) & 0x0F80) << 2)
 	return class | method
 }
 
@@ -164,6 +168,10 @@ func (a *Attribute) String(transactionID string) string {
 	case AttrNonce:
 		value = string(a.Value)
 	case AttrRequestedAddressFamily:
+		if len(a.Value) < 4 {
+			value = "invalid"
+			break
+		}
 		value = RequestedAddressFamilyString(AllocateProtocol(a.Value[0]))
 	case AttrXorMappedAddress:
 		host, port, _ := ConvertXORAddr(a.Value, transactionID)
@@ -176,9 +184,18 @@ func (a *Attribute) String(transactionID string) string {
 		value = fmt.Sprintf("%02x", a.Value)
 	// TURN
 	case AttrChannelNumber:
-		value = string(a.Value)
+		if len(a.Value) < 2 {
+			value = "invalid"
+			break
+		}
+		chanNum := binary.BigEndian.Uint16(a.Value[:2])
+		value = fmt.Sprintf("0x%04x", chanNum)
 	case AttrLifetime:
-		value = strconv.FormatUint(binary.BigEndian.Uint64(a.Value), 10)
+		if len(a.Value) < 4 {
+			value = "invalid"
+			break
+		}
+		value = strconv.FormatUint(uint64(binary.BigEndian.Uint32(a.Value)), 10)
 	case AttrBandwidth:
 		value = string(a.Value)
 	case AttrXorPeerAddress:
@@ -190,15 +207,29 @@ func (a *Attribute) String(transactionID string) string {
 		host, port, _ := ConvertXORAddr(a.Value, transactionID)
 		value = fmt.Sprintf("%02x (%s:%d)", a.Value, host, port)
 	case AttrEvenPort:
-		value = string(a.Value)
+		if len(a.Value) < 1 {
+			value = "invalid"
+			break
+		}
+		// RFC 5766 §14.6: R bit (MSB of first byte) requests reservation of next port
+		if a.Value[0]&0x80 != 0 {
+			value = "R=1"
+		} else {
+			value = "R=0"
+		}
 	case AttrRequestedTransport:
-		value = RequestedTransportString(RequestedTransport(binary.LittleEndian.Uint16(a.Value)))
+		// RFC 5766 §14.7: first byte is protocol; remaining 3 bytes are reserved
+		if len(a.Value) < 4 {
+			value = "invalid"
+			break
+		}
+		value = RequestedTransportString(RequestedTransport(a.Value[0]))
 	case AttrDontFragment:
 		value = string(a.Value)
 	case AttrTimerVal:
 		value = string(a.Value)
 	case AttrReservationToken:
-		value = string(a.Value)
+		value = fmt.Sprintf("%02x", a.Value)
 	// TURNTCP
 	case AttrConnectionID:
 		value = fmt.Sprintf("%02x", a.Value)
@@ -258,7 +289,7 @@ const (
 	// AttrNonce https://tools.ietf.org/html/rfc5389#section-15.8
 	AttrNonce AttributeType = 0x0015
 	// https://datatracker.ietf.org/doc/html/rfc6156#section-10.1
-	AttrRequestedAddressFamily = 0x0017
+	AttrRequestedAddressFamily AttributeType = 0x0017
 	// AttrXorMappedAddress https://tools.ietf.org/html/rfc5389#section-15.2
 	AttrXorMappedAddress AttributeType = 0x0020
 	// AttrSoftware https://tools.ietf.org/html/rfc5389#section-15.10
@@ -267,6 +298,12 @@ const (
 	AttrAlternateServer AttributeType = 0x8023
 	// AttrFingerprint https://tools.ietf.org/html/rfc5389#section-15.5
 	AttrFingerprint AttributeType = 0x8028
+
+	// ICE https://datatracker.ietf.org/doc/html/rfc8445#section-16.1
+	AttrPriority       AttributeType = 0x0024
+	AttrUseCandidate   AttributeType = 0x0025
+	AttrICEControlled  AttributeType = 0x8029
+	AttrICEControlling AttributeType = 0x802a
 
 	// old RFC5780 https://www.rfc-editor.org/rfc/rfc5780#section-7
 	AttrChangeRequest  AttributeType = 0x0003
@@ -289,6 +326,10 @@ var attrNames = map[AttributeType]string{ // nolint:exhaustive
 	AttrSoftware:               "SOFTWARE",
 	AttrAlternateServer:        "ALTERNATE-SERVER",
 	AttrFingerprint:            "FINGERPRINT",
+	AttrPriority:               "PRIORITY",
+	AttrUseCandidate:           "USE-CANDIDATE",
+	AttrICEControlled:          "ICE-CONTROLLED",
+	AttrICEControlling:         "ICE-CONTROLLING",
 	AttrChangeRequest:          "CHANGE-REQUEST",
 	AttrPadding:                "PADDING",
 	AttrResponsePort:           "RESPONSE-PORT",
@@ -314,7 +355,11 @@ type Error struct {
 
 // ParseError returns an Error type from a byte slice
 func ParseError(buf []byte) Error {
-	errorCode := int(buf[2])*100 + int(buf[3])
+	if len(buf) < 4 {
+		return Error{}
+	}
+	// only the lower 3 bits are the class, the rest is reserved
+	errorCode := int(buf[2]&0x07)*100 + int(buf[3])
 	errorText := buf[4:]
 	return Error{
 		ErrorCode: ErrorCode(errorCode), // nolint:gosec
@@ -376,7 +421,7 @@ const (
 	// https://datatracker.ietf.org/doc/html/rfc6156#section-10.2
 	ErrorAddressFamilyNotSupported ErrorCode = 440
 	// https://datatracker.ietf.org/doc/html/rfc6156#section-10.2
-	ErrorPeerAddressFamilyMissmatch ErrorCode = 443
+	ErrorPeerAddressFamilyMismatch ErrorCode = 443
 	// ErrorServerError error
 	/*
 		Server Error: The server has suffered a temporary error.  The
@@ -387,12 +432,12 @@ const (
 
 // nolint:unused
 var StunErrorNames = map[ErrorCode]string{ // nolint:exhaustive
-	ErrorTryAlternate:               "Try Alternate",
-	ErrorBadRequest:                 "Bad Request",
-	ErrorUnauthorized:               "Unauthorized",
-	ErrorUnknownAttribute:           "Unknown Attribute",
-	ErrorStaleNonce:                 "Stale Nonce",
-	ErrorAddressFamilyNotSupported:  "Address Family not supported",
-	ErrorPeerAddressFamilyMissmatch: "Peer Address Family Missmatch",
-	ErrorServerError:                "Server Error",
+	ErrorTryAlternate:              "Try Alternate",
+	ErrorBadRequest:                "Bad Request",
+	ErrorUnauthorized:              "Unauthorized",
+	ErrorUnknownAttribute:          "Unknown Attribute",
+	ErrorStaleNonce:                "Stale Nonce",
+	ErrorAddressFamilyNotSupported: "Address Family not Supported",
+	ErrorPeerAddressFamilyMismatch: "Peer Address Family Mismatch",
+	ErrorServerError:               "Server Error",
 }

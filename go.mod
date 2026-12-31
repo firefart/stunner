@@ -3,7 +3,7 @@ module github.com/firefart/stunner
 go 1.26.0
 
 require (
-	github.com/firefart/gosocks v0.4.2
+	github.com/firefart/gosocks v0.4.3
 	github.com/pion/dtls/v2 v2.2.12
 	github.com/sirupsen/logrus v1.10.2
 	github.com/urfave/cli/v2 v2.27.7

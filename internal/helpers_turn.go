@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"context"
 	"encoding/binary"
-	"errors"
 	"fmt"
 	"net"
 	"net/netip"
@@ -39,7 +38,7 @@ func xor(content, key []byte) []byte {
 //	        Figure 6: Format of XOR-MAPPED-ADDRESS Attribute
 func xorAddr(ip netip.Addr, port uint16, transactionID []byte) ([]byte, error) {
 	var family uint16
-	var key = MagicCookie
+	key := bytes.Clone(MagicCookie)
 
 	switch {
 	case ip.Is6():
@@ -106,7 +105,7 @@ func ConvertXORAddr(input []byte, transactionID string) (string, uint16, error) 
 	portInt := binary.BigEndian.Uint16(portRaw)
 	port := portInt ^ magicInt
 
-	key := MagicCookie
+	key := bytes.Clone(MagicCookie)
 	switch family[1] {
 	case 0x01:
 		// IPv4, nothing to do
@@ -125,10 +124,11 @@ func ConvertXORAddr(input []byte, transactionID string) (string, uint16, error) 
 // SetupTurnConnection executes the following:
 //
 //	Allocate Unauth (to get realm and nonce)
-//	Allocate Auth
+//	Allocate Auth (only if the server requires authentication)
 //	CreatePermission
 //
-// it returns the connection, the realm, the nonce and an error
+// it returns the connection, the realm, the nonce and an error. Realm and nonce
+// are empty if the server does not require authentication.
 func SetupTurnConnection(ctx context.Context, logger DebugLogger, connectProtocol string, turnServer string, useTLS bool, timeout time.Duration, targetHost netip.Addr, targetPort uint16, username, password string) (net.Conn, string, string, error) {
 	remote, err := Connect(ctx, connectProtocol, turnServer, useTLS, timeout)
 	if err != nil {
@@ -140,35 +140,24 @@ func SetupTurnConnection(ctx context.Context, logger DebugLogger, connectProtoco
 		addressFamily = AllocateProtocolIPv6
 	}
 
-	allocateRequest := AllocateRequest(RequestedTransportUDP, addressFamily)
-	allocateResponse, err := allocateRequest.SendAndReceive(ctx, logger, remote, timeout)
+	realm, nonce, err := Allocate(ctx, logger, remote, timeout, RequestedTransportUDP, addressFamily, username, password)
 	if err != nil {
-		return nil, "", "", fmt.Errorf("error on sending AllocateRequest: %w", err)
-	}
-	if allocateResponse.Header.MessageType.Class != MsgTypeClassError {
-		return nil, "", "", errors.New("MessageClass is not Error (should be not authenticated)")
+		remote.Close()
+		return nil, "", "", err
 	}
 
-	realm := string(allocateResponse.GetAttribute(AttrRealm).Value)
-	nonce := string(allocateResponse.GetAttribute(AttrNonce).Value)
-
-	allocateRequest = AllocateRequestAuth(username, password, nonce, realm, RequestedTransportUDP, addressFamily)
-	allocateResponse, err = allocateRequest.SendAndReceive(ctx, logger, remote, timeout)
-	if err != nil {
-		return nil, "", "", fmt.Errorf("error on sending AllocateRequest Auth: %w", err)
-	}
-	if allocateResponse.Header.MessageType.Class == MsgTypeClassError {
-		return nil, "", "", fmt.Errorf("error on AllocateRequest Auth: %s", allocateResponse.GetErrorString())
-	}
 	permissionRequest, err := CreatePermissionRequest(username, password, nonce, realm, targetHost, targetPort)
 	if err != nil {
+		remote.Close()
 		return nil, "", "", fmt.Errorf("error on generating CreatePermissionRequest: %w", err)
 	}
 	permissionResponse, err := permissionRequest.SendAndReceive(ctx, logger, remote, timeout)
 	if err != nil {
+		remote.Close()
 		return nil, "", "", fmt.Errorf("error on sending CreatePermissionRequest: %w", err)
 	}
 	if permissionResponse.Header.MessageType.Class == MsgTypeClassError {
+		remote.Close()
 		return nil, "", "", fmt.Errorf("error on CreatePermission: %s", permissionResponse.GetErrorString())
 	}
 

@@ -1,7 +1,7 @@
 package internal
 
 import (
-	"bytes"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"strings"
@@ -11,9 +11,17 @@ import (
 
 // newStun creates a new STUN object
 func newStun() *Stun {
+	return newStunWithRandom(helper.RandomBytes)
+}
+
+func newStunWithRandom(randomBytes func(int) ([]byte, error)) *Stun {
+	b, err := randomBytes(12)
+	if err != nil || len(b) != 12 {
+		b = make([]byte, 12)
+	}
 	return &Stun{
 		Header: Header{
-			TransactionID: helper.RandomString(12),
+			TransactionID: string(b),
 		},
 	}
 }
@@ -72,14 +80,8 @@ func (s *Stun) Serialize() ([]byte, error) {
 	if authenticated {
 		attributes = append(attributes, helper.PutUint16(AttrMessageIntegrity.Value())...)
 		attributes = append(attributes, helper.PutUint16(messageIntegritySize)...)
-		// dummy data, will be replaced later after calculating the main header
-		attributes = append(attributes, []byte("_DUMMYDATADUMMYDATA_")...)
+		attributes = append(attributes, make([]byte, messageIntegritySize)...)
 	}
-
-	// fingerprintPos := len(attributes)
-	// attributes = append(attributes, PutUint16(AttrFingerprint.Value())...)
-	// attributes = append(attributes, PutUint16(fingerPrintSize)...)
-	// attributes = append(attributes, []byte("!!!!")...)
 
 	var buf []byte
 	buf = append(buf, s.Header.MessageType.Serialize()...)
@@ -95,21 +97,32 @@ func (s *Stun) Serialize() ([]byte, error) {
 	buf = append(buf, attributes...)
 
 	if authenticated {
-		realm := string(s.GetAttribute(AttrRealm).Value)
 		// update message integrity
 		// buffer needs to be without message integrity and fingerprint, but the length needs to be correct
-		messageInt, err := calculateMessageIntegrity(buf[:integrityPos+headerSize], s.Username, realm, s.Password)
+		var messageInt []byte
+		var err error
+		if s.ShortTermAuth {
+			messageInt, err = messageIntegrity(buf[:integrityPos+headerSize], []byte(s.Password))
+		} else {
+			realm := string(s.GetAttribute(AttrRealm).Value)
+			messageInt, err = calculateMessageIntegrity(buf[:integrityPos+headerSize], s.Username, realm, s.Password)
+		}
 		if err != nil {
 			return nil, err
 		}
-		buf = bytes.ReplaceAll(buf, []byte("_DUMMYDATADUMMYDATA_"), messageInt)
+		copy(buf[headerSize+integrityPos+4:headerSize+integrityPos+4+messageIntegritySize], messageInt)
 	}
 
-	// Fingerprint
-	// fingerPrint := generateFingerprint(buf[:fingerprintPos+headerSize])
-	// buf = bytes.ReplaceAll(buf, []byte("!!!!"), fingerPrint)
+	if s.Fingerprint {
+		// the length needs to include the fingerprint, but MESSAGE-INTEGRITY is
+		// calculated without it. So this needs to be the last step.
+		binary.BigEndian.PutUint16(buf[2:4], uint16(len(attributes)+4+fingerPrintSize)) // nolint:gosec
+		crc := generateFingerprint(buf)
+		buf = append(buf, helper.PutUint16(AttrFingerprint.Value())...)
+		buf = append(buf, helper.PutUint16(fingerPrintSize)...)
+		buf = append(buf, crc...)
+	}
 
-	// trim buffer
 	return buf, nil
 }
 

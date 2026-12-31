@@ -14,6 +14,9 @@ import (
 	"github.com/sirupsen/logrus"
 )
 
+// maxCommunityLength keeps the SNMP request well below the size of a single packet
+const maxCommunityLength = 1024
+
 type UDPScannerOpts struct {
 	TurnServer      string
 	Protocol        string
@@ -37,11 +40,8 @@ func (opts UDPScannerOpts) Validate() error {
 	if opts.Protocol != "tcp" && opts.Protocol != "udp" {
 		return errors.New("protocol needs to be either tcp or udp")
 	}
-	if opts.Username == "" {
-		return errors.New("please supply a username")
-	}
-	if opts.Password == "" {
-		return errors.New("please supply a password")
+	if err := validateCredentials(opts.Username, opts.Password); err != nil {
+		return err
 	}
 	if opts.Log == nil {
 		return errors.New("please supply a valid logger")
@@ -49,8 +49,14 @@ func (opts UDPScannerOpts) Validate() error {
 	if opts.CommunityString == "" {
 		return errors.New("please supply a valid community string")
 	}
+	if len(opts.CommunityString) > maxCommunityLength {
+		return fmt.Errorf("community string is too long, maximum is %d", maxCommunityLength)
+	}
 	if opts.DomainName == "" {
 		return errors.New("please supply a valid domain name")
+	}
+	if _, err := encodeDNSName(opts.DomainName); err != nil {
+		return err
 	}
 	// no need to check IPs, it can be nil
 
@@ -76,14 +82,50 @@ func UDPScanner(ctx context.Context, opts UDPScannerOpts) error {
 		}
 		opts.Log.Debugf("Scanning %s", ip.IP.String())
 		if err := snmpScan(ctx, opts, ip.IP, 161, opts.CommunityString); err != nil {
+			if errors.Is(err, internal.ErrAuthRequired) {
+				return err
+			}
 			opts.Log.Errorf("error on running SNMP Scan for ip %s: %v", ip.IP.String(), err)
 		}
 		if err := dnsScan(ctx, opts, ip.IP, 53, opts.DomainName); err != nil {
+			if errors.Is(err, internal.ErrAuthRequired) {
+				return err
+			}
 			opts.Log.Errorf("error on running DNS Scan for ip %s: %v", ip.IP.String(), err)
 		}
 	}
 
 	return nil
+}
+
+// berLength encodes a length in the ASN.1 BER format
+func berLength(n int) []byte {
+	switch {
+	case n < 0x80:
+		return []byte{byte(n)} // nolint: gosec
+	case n <= 0xff:
+		return []byte{0x81, byte(n)} // nolint: gosec
+	default:
+		return append([]byte{0x82}, helper.PutUint16(uint16(n))...) // nolint: gosec
+	}
+}
+
+// encodeDNSName converts a domain name to the null terminated DNS wire format
+func encodeDNSName(name string) ([]byte, error) {
+	var buf []byte
+	// a trailing dot only marks a fully qualified name
+	for label := range strings.SplitSeq(strings.TrimSuffix(name, "."), ".") {
+		if label == "" || len(label) > 63 {
+			return nil, fmt.Errorf("invalid domain name %q: labels need to be between 1 and 63 characters", name)
+		}
+		buf = append(buf, byte(len(label))) // nolint: gosec
+		buf = append(buf, label...)
+	}
+	buf = append(buf, 0x00)
+	if len(buf) > 255 {
+		return nil, fmt.Errorf("invalid domain name %q: too long", name)
+	}
+	return buf, nil
 }
 
 func snmpScan(ctx context.Context, opts UDPScannerOpts, ip netip.Addr, port uint16, community string) error {
@@ -125,7 +167,7 @@ func snmpScan(ctx context.Context, opts UDPScannerOpts, ip netip.Addr, port uint
 	// 4 - some random stuff
 	inner = append(inner, 0x04)
 	// length of community string
-	inner = append(inner, uint8(len(community))) // nolint: gosec
+	inner = append(inner, berLength(len(community))...)
 	// community string
 	inner = append(inner, []byte(community)...)
 	// get-next 1.3.6.1.2.1
@@ -138,7 +180,7 @@ func snmpScan(ctx context.Context, opts UDPScannerOpts, ip netip.Addr, port uint
 	// Sequence
 	snmp = append(snmp, 0x30)
 	// Overall Length
-	snmp = append(snmp, uint8(len(inner))) // nolint: gosec
+	snmp = append(snmp, berLength(len(inner))...)
 	snmp = append(snmp, inner...)
 
 	snmpLen := len(snmp)
@@ -147,13 +189,15 @@ func snmpScan(ctx context.Context, opts UDPScannerOpts, ip netip.Addr, port uint
 	buf = append(buf, channelNumber...)
 	buf = append(buf, helper.PutUint16(uint16(snmpLen))...) // nolint: gosec
 	buf = append(buf, snmp...)
+	// mandatory on TCP, otherwise the server waits for more data
+	buf = internal.Padding(buf)
 
 	err = helper.ConnectionWrite(ctx, remote, buf, opts.Timeout)
 	if err != nil {
 		return fmt.Errorf("error on sending SNMP request: %w", err)
 	}
 
-	resp, err := helper.ConnectionReadAll(ctx, remote, opts.Timeout)
+	resp, err := internal.ReadChannelData(ctx, remote, opts.Timeout)
 	if err != nil {
 		// ignore timeouts
 		if errors.Is(err, helper.ErrTimeout) {
@@ -168,7 +212,7 @@ func snmpScan(ctx context.Context, opts UDPScannerOpts, ip netip.Addr, port uint
 	}
 
 	opts.Log.Infof("received %d bytes on channel %02x for ip %s", len(data), channel, ip.String())
-	opts.Log.Infof("UDP Response: %s", string(resp))
+	opts.Log.Infof("UDP Response: %s", string(data))
 
 	return nil
 }
@@ -218,14 +262,10 @@ func dnsScan(ctx context.Context, opts UDPScannerOpts, ip netip.Addr, port uint1
 	dns = append(dns, helper.PutUint16(0)...)
 
 	// Query: LEN, DOMAIN (null byte terminated), 0x0001, 0x0001
-	domainParts := strings.Split(dnsName, ".")
-	var domainBuf []byte
-	for _, x := range domainParts {
-		domainBuf = append(domainBuf, uint8(len(x))) // nolint: gosec
-		domainBuf = append(domainBuf, []byte(x)...)
+	domainBuf, err := encodeDNSName(dnsName)
+	if err != nil {
+		return err
 	}
-	// terminate with a null byte
-	domainBuf = append(domainBuf, 0x00)
 	// Type A
 	domainBuf = append(domainBuf, helper.PutUint16(1)...)
 	// Class: IN
@@ -239,13 +279,15 @@ func dnsScan(ctx context.Context, opts UDPScannerOpts, ip netip.Addr, port uint1
 	buf = append(buf, channelNumber...)
 	buf = append(buf, helper.PutUint16(uint16(dnsLen))...) // nolint: gosec
 	buf = append(buf, dns...)
+	// mandatory on TCP, otherwise the server waits for more data
+	buf = internal.Padding(buf)
 
 	err = helper.ConnectionWrite(ctx, remote, buf, opts.Timeout)
 	if err != nil {
 		return fmt.Errorf("error on sending DNS request: %w", err)
 	}
 
-	resp, err := helper.ConnectionReadAll(ctx, remote, opts.Timeout)
+	resp, err := internal.ReadChannelData(ctx, remote, opts.Timeout)
 	if err != nil {
 		// ignore timeouts
 		if errors.Is(err, helper.ErrTimeout) {
@@ -260,7 +302,7 @@ func dnsScan(ctx context.Context, opts UDPScannerOpts, ip netip.Addr, port uint1
 	}
 
 	opts.Log.Infof("received %d bytes on channel %02x for ip %s", len(data), channel, ip.String())
-	opts.Log.Infof("UDP Response: %s", string(resp))
+	opts.Log.Infof("UDP Response: %s", string(data))
 
 	return nil
 }

@@ -10,7 +10,7 @@ import (
 )
 
 const (
-	fingerprint = 0x5354554e // nolint:unused
+	fingerprint = 0x5354554e
 )
 
 // Align the uint16 number to the smallest multiple of 4, which is larger than
@@ -31,7 +31,6 @@ value of the attribute is computed as the CRC-32 of the STUN message
 up to (but excluding) the FINGERPRINT attribute itself, XOR'ed with
 the 32-bit value 0x5354554e
 */
-// nolint:unused
 func generateFingerprint(buf []byte) []byte {
 	crc := crc32.ChecksumIEEE(buf) ^ fingerprint
 	ret := make([]byte, 4)
@@ -47,8 +46,10 @@ func calculateMessageIntegrity(buf []byte, username, realm, password string) ([]
 	if _, err := md.Write([]byte(key)); err != nil {
 		return nil, err
 	}
-	hmacKey := md.Sum(nil)
+	return messageIntegrity(buf, md.Sum(nil))
+}
 
+func messageIntegrity(buf, hmacKey []byte) ([]byte, error) {
 	x := hmac.New(sha1.New, hmacKey)
 	if _, err := x.Write(buf); err != nil {
 		return nil, err

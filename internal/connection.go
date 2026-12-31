@@ -1,9 +1,9 @@
 package internal
 
 import (
-	"bufio"
 	"context"
 	"crypto/tls"
+	"encoding/binary"
 	"fmt"
 	"net"
 	"slices"
@@ -56,6 +56,7 @@ func Connect(ctx context.Context, protocol string, turnServer string, useTLS boo
 			InsecureSkipVerify: true,
 		})
 		if err != nil {
+			conn.Close()
 			return nil, fmt.Errorf("error on establishing a DTLS connection to the server: %w", err)
 		}
 		return dtlsConn, nil
@@ -85,31 +86,73 @@ func (s *Stun) SendAndReceive(ctx context.Context, logger DebugLogger, conn net.
 		return nil, fmt.Errorf("SendAndReceive: %w", err)
 	}
 
-	// need this otherwise the read call is blocking forever
-	if err := conn.SetReadDeadline(time.Now().Add(timeout)); err != nil {
-		return nil, fmt.Errorf("could not set read deadline: %w", err)
+	deadline := time.Now().Add(timeout)
+	for {
+		data, err := readMessage(ctx, conn, time.Until(deadline))
+		if err != nil {
+			return nil, fmt.Errorf("SendAndReceive: %w", err)
+		}
+		resp, err := fromBytes(data)
+		if err != nil {
+			return nil, fmt.Errorf("fromBytes: %w", err)
+		}
+		logger.Debugf("Received\n%s", resp.String())
+		// The server can also send messages on its own, for example ICE agents
+		// start their own connectivity checks. These are never our response.
+		if resp.Header.MessageType.Class == MsgTypeClassSuccess || resp.Header.MessageType.Class == MsgTypeClassError {
+			return resp, nil
+		}
+	}
+}
+
+// readMessage reads the raw bytes of a single STUN message
+func readMessage(ctx context.Context, conn net.Conn, timeout time.Duration) ([]byte, error) {
+	if helper.IsDatagram(conn) {
+		data, err := helper.ConnectionReadDatagram(ctx, conn, timeout)
+		if err != nil {
+			return nil, fmt.Errorf("ConnectionReadDatagram: %w", err)
+		}
+		if err := validateHeader(data); err != nil {
+			return nil, err
+		}
+		// ignore trailing data after the message
+		size := headerSize + int(parseHeader(data).MessageLength)
+		return data[:min(size, len(data))], nil
 	}
 
-	r := bufio.NewReader(conn)
-	// read the header first to get the message length
-	header, err := helper.ConnectionRead(ctx, r, headerSize, timeout)
+	// Only read the message itself and leave additional data on the connection
+	// for later read operations. For example the relayed data can directly
+	// follow a ConnectionBind response.
+	header, err := helper.ConnectionReadFull(ctx, conn, headerSize, timeout)
 	if err != nil {
 		return nil, fmt.Errorf("ConnectionRead Header: %w", err)
 	}
-	headerParsed := parseHeader(header)
-	expectedPacketSize := int(headerParsed.MessageLength) // + headerSize
-	logger.Debugf("expectedPacketSize %d", expectedPacketSize)
-
-	// only read the message length and leave potential additional data on the connection
-	// for later read operations
-	buffer, err := helper.ConnectionRead(ctx, r, expectedPacketSize, timeout)
+	// check before trusting the length, the server might not speak STUN at all
+	if err := validateHeader(header); err != nil {
+		return nil, err
+	}
+	body, err := helper.ConnectionReadFull(ctx, conn, int(parseHeader(header).MessageLength), timeout)
 	if err != nil {
 		return nil, fmt.Errorf("ConnectionRead: %w", err)
 	}
-	resp, err := fromBytes(slices.Concat(header, buffer))
-	if err != nil {
-		return nil, fmt.Errorf("fromBytes: %w", err)
+	return slices.Concat(header, body), nil
+}
+
+// ReadChannelData reads a single raw ChannelData message including its padding
+func ReadChannelData(ctx context.Context, conn net.Conn, timeout time.Duration) ([]byte, error) {
+	if helper.IsDatagram(conn) {
+		return helper.ConnectionReadDatagram(ctx, conn, timeout)
 	}
-	logger.Debugf("Received\n%s", resp.String())
-	return resp, nil
+
+	header, err := helper.ConnectionReadFull(ctx, conn, channelDataHeaderSize, timeout)
+	if err != nil {
+		return nil, err
+	}
+	// RFC 5766 §11.5: ChannelData is always padded to 4 bytes on stream transports
+	size := (int(binary.BigEndian.Uint16(header[2:4])) + 3) &^ 3
+	body, err := helper.ConnectionReadFull(ctx, conn, size, timeout)
+	if err != nil {
+		return nil, err
+	}
+	return slices.Concat(header, body), nil
 }

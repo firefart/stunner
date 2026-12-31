@@ -18,7 +18,6 @@ import (
 
 // SocksTurnTCPHandler is the implementation of a TCP TURN server
 type SocksTurnTCPHandler struct {
-	ControlConnection      net.Conn
 	TURNUsername           string
 	TURNPassword           string
 	Server                 string
@@ -26,9 +25,16 @@ type SocksTurnTCPHandler struct {
 	UseTLS                 bool
 	DropNonPrivateRequests bool
 	Log                    *logrus.Logger
-	realm                  string
-	nonce                  string
 }
+
+// session holds the state of a single proxied connection
+type session struct {
+	controlConnection net.Conn
+	realm             string
+	nonce             string
+}
+
+type sessionKey struct{}
 
 // Init connects to the STUN server, sets the connection up and returns the data connections
 func (s *SocksTurnTCPHandler) Init(ctx context.Context, request socks.Request) (context.Context, io.ReadWriteCloser, *socks.Error) {
@@ -60,6 +66,9 @@ func (s *SocksTurnTCPHandler) Init(ctx context.Context, request socks.Request) (
 		return ctx, nil, socks.NewError(socks.RequestReplyAddressTypeNotSupported, fmt.Errorf("AddressType %#x not implemented", request.AddressType))
 	}
 
+	// use the IPv4 address for IPv4-mapped IPv6 addresses
+	target = target.Unmap()
+
 	if s.DropNonPrivateRequests && !helper.IsPrivateIP(target) {
 		s.Log.Debugf("dropping non private connection to %s:%d", target.String(), request.DestinationPort)
 		return ctx, nil, socks.NewError(socks.RequestReplyHostUnreachable, fmt.Errorf("dropping non private connection to %s:%d", target.String(), request.DestinationPort))
@@ -69,155 +78,92 @@ func (s *SocksTurnTCPHandler) Init(ctx context.Context, request socks.Request) (
 	if err != nil {
 		return ctx, nil, socks.NewError(socks.RequestReplyHostUnreachable, err)
 	}
-	s.realm = realm
-	s.nonce = nonce
 
-	// we need to keep this connection open
-	s.ControlConnection = controlConnection
-	return ctx, dataConnection, nil
+	// The handler is shared between all proxied connections, so the state of a
+	// single connection is passed via the context.
+	return context.WithValue(ctx, sessionKey{}, &session{
+		// we need to keep this connection open
+		controlConnection: controlConnection,
+		realm:             realm,
+		nonce:             nonce,
+	}), dataConnection, nil
 }
 
-// Refresh is used to refresh an active connection every 2 minutes
+// Refresh is used to refresh an active connection every 5 minutes
 func (s *SocksTurnTCPHandler) Refresh(ctx context.Context) {
-	nonce := s.nonce
-	realm := s.realm
+	sess, ok := ctx.Value(sessionKey{}).(*session)
+	if !ok {
+		return
+	}
 	tick := time.NewTicker(5 * time.Minute) // default timeout on coturn is 600 seconds (10 minutes)
+	defer tick.Stop()
 	for {
 		select {
 		case <-ctx.Done():
 			return
 		case <-tick.C:
 			s.Log.Debug("[socks] refreshing connection")
-			refresh := internal.RefreshRequest(s.TURNUsername, s.TURNPassword, nonce, realm)
-			response, err := refresh.SendAndReceive(ctx, s.Log, s.ControlConnection, s.Timeout)
-			if err != nil {
-				s.Log.Error(err)
+			if err := s.refresh(ctx, sess); err != nil {
+				// the control connection is closed when the proxied connection ends
+				if ctx.Err() == nil {
+					s.Log.Errorf("[socks] could not refresh connection: %v", err)
+				}
 				return
-			}
-			// should happen on a stale nonce
-			if response.Header.MessageType.Class == internal.MsgTypeClassError {
-				realm := string(response.GetAttribute(internal.AttrRealm).Value)
-				nonce := string(response.GetAttribute(internal.AttrNonce).Value)
-				s.nonce = nonce
-				s.realm = realm
-				refresh = internal.RefreshRequest(s.TURNUsername, s.TURNPassword, nonce, realm)
-				response, err = refresh.SendAndReceive(ctx, s.Log, s.ControlConnection, s.Timeout)
-				if err != nil {
-					s.Log.Error(err)
-					return
-				}
-				if response.Header.MessageType.Class == internal.MsgTypeClassError {
-					s.Log.Error(response.GetErrorString())
-					return
-				}
 			}
 		}
 	}
 }
 
-const bufferLength = 1024 * 100
+func (s *SocksTurnTCPHandler) refresh(ctx context.Context, sess *session) error {
+	request := internal.RefreshRequest(s.TURNUsername, s.TURNPassword, sess.nonce, sess.realm)
+	response, err := request.SendAndReceive(ctx, s.Log, sess.controlConnection, s.Timeout)
+	if err != nil {
+		return err
+	}
+	if response.Header.MessageType.Class != internal.MsgTypeClassError {
+		return nil
+	}
 
-type readDeadline interface {
-	SetReadDeadline(time.Time) error
+	// should happen on a stale nonce, so retry with the new one
+	nonce := response.GetAttribute(internal.AttrNonce).Value
+	if len(nonce) == 0 {
+		return errors.New(response.GetErrorString())
+	}
+	sess.nonce = string(nonce)
+	if realm := response.GetAttribute(internal.AttrRealm).Value; len(realm) > 0 {
+		sess.realm = string(realm)
+	}
+	request = internal.RefreshRequest(s.TURNUsername, s.TURNPassword, sess.nonce, sess.realm)
+	response, err = request.SendAndReceive(ctx, s.Log, sess.controlConnection, s.Timeout)
+	if err != nil {
+		return err
+	}
+	if response.Header.MessageType.Class == internal.MsgTypeClassError {
+		return errors.New(response.GetErrorString())
+	}
+	return nil
 }
-type writeDeadline interface {
-	SetWriteDeadline(time.Time) error
+
+// copyHandler returns the default handler which copies data until EOF or until
+// there was no traffic for the duration of the timeout
+func (s *SocksTurnTCPHandler) copyHandler() socks.DefaultHandler {
+	return socks.DefaultHandler{Timeout: s.Timeout, Log: s.Log}
 }
 
 // ReadFromClient is used to copy data
 func (s *SocksTurnTCPHandler) ReadFromClient(ctx context.Context, client io.ReadCloser, remote io.WriteCloser) error {
-	for {
-		// anonymous func for defer
-		// this might not be the fastest, but it does the trick
-		// in this case the timeout is per buffer read/write to support
-		// long-running downloads.
-		err := func() error {
-			timeOut := time.Now().Add(s.Timeout)
-
-			ctx, cancel := context.WithDeadline(ctx, timeOut)
-			defer cancel()
-
-			select {
-			case <-ctx.Done():
-				return ctx.Err()
-			default:
-				if c, ok := remote.(writeDeadline); ok {
-					if err := c.SetWriteDeadline(timeOut); err != nil {
-						return fmt.Errorf("could not set write deadline on remote: %w", err)
-					}
-				}
-
-				if c, ok := client.(readDeadline); ok {
-					if err := c.SetReadDeadline(timeOut); err != nil {
-						return fmt.Errorf("could not set read deadline on client: %w", err)
-					}
-				}
-
-				i, err := io.CopyN(remote, client, bufferLength)
-				if errors.Is(err, io.EOF) {
-					return nil
-				} else if err != nil {
-					return fmt.Errorf("ReadFromClient: %w", err)
-				}
-				s.Log.Debugf("[socks] wrote %d bytes to client", i)
-			}
-			return nil
-		}()
-		if err != nil {
-			return err
-		}
-	}
+	return s.copyHandler().ReadFromClient(ctx, client, remote)
 }
 
 // ReadFromRemote is used to copy data
 func (s *SocksTurnTCPHandler) ReadFromRemote(ctx context.Context, remote io.ReadCloser, client io.WriteCloser) error {
-	for {
-		// anonymous func for defer
-		// this might not be the fastest, but it does the trick
-		// in this case the timeout is per buffer read/write to support
-		// long-running downloads.
-		err := func() error {
-			timeOut := time.Now().Add(s.Timeout)
-
-			ctx, cancel := context.WithDeadline(ctx, timeOut)
-			defer cancel()
-
-			select {
-			case <-ctx.Done():
-				return ctx.Err()
-			default:
-				if c, ok := client.(writeDeadline); ok {
-					if err := c.SetWriteDeadline(timeOut); err != nil {
-						return fmt.Errorf("could not set write deadline on client: %w", err)
-					}
-				}
-
-				if c, ok := remote.(readDeadline); ok {
-					if err := c.SetReadDeadline(timeOut); err != nil {
-						return fmt.Errorf("could not set read deadline on remote: %w", err)
-					}
-				}
-
-				i, err := io.CopyN(client, remote, bufferLength)
-				if errors.Is(err, io.EOF) {
-					return nil
-				} else if err != nil {
-					return fmt.Errorf("ReadFromRemote: %w", err)
-				}
-				s.Log.Debugf("[socks] wrote %d bytes to remote", i)
-			}
-			return nil
-		}()
-		if err != nil {
-			return err
-		}
-	}
+	return s.copyHandler().ReadFromRemote(ctx, remote, client)
 }
 
-// Close closes the stored control connection
-func (s *SocksTurnTCPHandler) Close(_ context.Context) error {
-	if s.ControlConnection != nil {
-		return s.ControlConnection.Close()
+// Close closes the control connection that belongs to the context
+func (s *SocksTurnTCPHandler) Close(ctx context.Context) error {
+	if sess, ok := ctx.Value(sessionKey{}).(*session); ok {
+		return sess.controlConnection.Close()
 	}
 	return nil
 }

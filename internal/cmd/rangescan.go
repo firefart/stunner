@@ -33,11 +33,8 @@ func (opts RangeScanOpts) Validate() error {
 	if opts.Protocol != "tcp" && opts.Protocol != "udp" {
 		return errors.New("protocol needs to be either tcp or udp")
 	}
-	if opts.Username == "" {
-		return errors.New("please supply a username")
-	}
-	if opts.Password == "" {
-		return errors.New("please supply a password")
+	if err := validateCredentials(opts.Username, opts.Password); err != nil {
+		return err
 	}
 	if opts.Log == nil {
 		return errors.New("please supply a valid logger")
@@ -107,6 +104,9 @@ func RangeScan(ctx context.Context, opts RangeScanOpts) error {
 		}
 
 		suc, err := scanUDP(ctx, opts, ip, 80)
+		if errors.Is(err, internal.ErrAuthRequired) {
+			return err
+		}
 		if err != nil {
 			opts.Log.Errorf("UDP %s: %v", ip, err)
 		}
@@ -123,6 +123,9 @@ func RangeScan(ctx context.Context, opts RangeScanOpts) error {
 		}
 
 		suc, err := scanTCP(ctx, opts, ip, 80)
+		if errors.Is(err, internal.ErrAuthRequired) {
+			return err
+		}
 		if err != nil {
 			opts.Log.Errorf("TCP %s: %v", ip, err)
 		}
@@ -145,25 +148,9 @@ func scanTCP(ctx context.Context, opts RangeScanOpts, targetHost netip.Addr, tar
 		addressFamily = internal.AllocateProtocolIPv6
 	}
 
-	allocateRequest := internal.AllocateRequest(internal.RequestedTransportTCP, addressFamily)
-	allocateResponse, err := allocateRequest.SendAndReceive(ctx, opts.Log, conn, opts.Timeout)
+	realm, nonce, err := internal.Allocate(ctx, opts.Log, conn, opts.Timeout, internal.RequestedTransportTCP, addressFamily, opts.Username, opts.Password)
 	if err != nil {
-		return false, fmt.Errorf("error on sending allocate request 1: %w", err)
-	}
-	if allocateResponse.Header.MessageType.Class != internal.MsgTypeClassError {
-		return false, errors.New("MessageClass is not Error (should be not authenticated)")
-	}
-
-	realm := string(allocateResponse.GetAttribute(internal.AttrRealm).Value)
-	nonce := string(allocateResponse.GetAttribute(internal.AttrNonce).Value)
-
-	allocateRequest = internal.AllocateRequestAuth(opts.Username, opts.Password, nonce, realm, internal.RequestedTransportTCP, addressFamily)
-	allocateResponse, err = allocateRequest.SendAndReceive(ctx, opts.Log, conn, opts.Timeout)
-	if err != nil {
-		return false, fmt.Errorf("error on sending allocate request 2: %w", err)
-	}
-	if allocateResponse.Header.MessageType.Class == internal.MsgTypeClassError {
-		return false, fmt.Errorf("error on allocate response: %s", allocateResponse.GetErrorString())
+		return false, err
 	}
 
 	connectRequest, err := internal.ConnectRequestAuth(opts.Username, opts.Password, nonce, realm, targetHost, targetPort)

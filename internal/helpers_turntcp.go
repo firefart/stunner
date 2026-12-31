@@ -2,7 +2,6 @@ package internal
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"net"
 	"net/netip"
@@ -10,13 +9,13 @@ import (
 )
 
 type keepAlive interface {
-	SetKeepAlive(bool)
+	SetKeepAlive(keepalive bool) error
 }
 
 // SetupTurnTCPConnection executes the following:
 //
 //	Allocate Unauth (to get realm and nonce)
-//	Allocate Auth
+//	Allocate Auth (only if the server requires authentication)
 //	Connect
 //	Opens Data Connection
 //	ConnectionBind
@@ -31,7 +30,9 @@ func SetupTurnTCPConnection(ctx context.Context, logger DebugLogger, turnServer 
 
 	if x, ok := controlConnection.(keepAlive); ok {
 		logger.Debug("controlconnection: set keepalive to true")
-		x.SetKeepAlive(true)
+		if err := x.SetKeepAlive(true); err != nil {
+			logger.Debugf("could not enable keepalive: %v", err)
+		}
 	}
 
 	logger.Debugf("opened turn tcp control connection from %s to %s", controlConnection.LocalAddr().String(), controlConnection.RemoteAddr().String())
@@ -41,49 +42,45 @@ func SetupTurnTCPConnection(ctx context.Context, logger DebugLogger, turnServer 
 		addressFamily = AllocateProtocolIPv6
 	}
 
-	allocateRequest := AllocateRequest(RequestedTransportTCP, addressFamily)
-	allocateResponse, err := allocateRequest.SendAndReceive(ctx, logger, controlConnection, timeout)
+	realm, nonce, err := Allocate(ctx, logger, controlConnection, timeout, RequestedTransportTCP, addressFamily, username, password)
 	if err != nil {
-		return "", "", nil, nil, fmt.Errorf("error on sending allocate request 1: %w", err)
-	}
-	if allocateResponse.Header.MessageType.Class != MsgTypeClassError {
-		return "", "", nil, nil, errors.New("MessageClass is not Error (should be not authenticated)")
-	}
-
-	realm := string(allocateResponse.GetAttribute(AttrRealm).Value)
-	nonce := string(allocateResponse.GetAttribute(AttrNonce).Value)
-
-	allocateRequest = AllocateRequestAuth(username, password, nonce, realm, RequestedTransportTCP, addressFamily)
-	allocateResponse, err = allocateRequest.SendAndReceive(ctx, logger, controlConnection, timeout)
-	if err != nil {
-		return "", "", nil, nil, fmt.Errorf("error on sending allocate request 2: %w", err)
-	}
-	if allocateResponse.Header.MessageType.Class == MsgTypeClassError {
-		return "", "", nil, nil, fmt.Errorf("error on allocate response: %s", allocateResponse.GetErrorString())
+		controlConnection.Close()
+		return "", "", nil, nil, err
 	}
 
 	connectRequest, err := ConnectRequestAuth(username, password, nonce, realm, targetHost, targetPort)
 	if err != nil {
+		controlConnection.Close()
 		return "", "", nil, nil, fmt.Errorf("error on generating Connect request: %w", err)
 	}
 	connectResponse, err := connectRequest.SendAndReceive(ctx, logger, controlConnection, timeout)
 	if err != nil {
+		controlConnection.Close()
 		return "", "", nil, nil, fmt.Errorf("error on sending Connect request: %w", err)
 	}
 	if connectResponse.Header.MessageType.Class == MsgTypeClassError {
+		controlConnection.Close()
 		return "", "", nil, nil, fmt.Errorf("error on Connect response: %s", connectResponse.GetErrorString())
 	}
 
+	// RFC 6062 §6.2.1: CONNECTION-ID is a 32-bit unsigned integer (exactly 4 bytes).
 	connectionID := connectResponse.GetAttribute(AttrConnectionID).Value
+	if len(connectionID) != 4 {
+		controlConnection.Close()
+		return "", "", nil, nil, fmt.Errorf("Connect response missing or invalid CONNECTION-ID: got %d bytes", len(connectionID))
+	}
 
 	dataConnection, err := Connect(ctx, "tcp", turnServer, useTLS, timeout)
 	if err != nil {
+		controlConnection.Close()
 		return "", "", nil, nil, fmt.Errorf("error on establishing data connection: %w", err)
 	}
 
 	if x, ok := dataConnection.(keepAlive); ok {
 		logger.Debug("dataconnection: set keepalive to true")
-		x.SetKeepAlive(true)
+		if err := x.SetKeepAlive(true); err != nil {
+			logger.Debugf("could not enable keepalive: %v", err)
+		}
 	}
 
 	logger.Debugf("opened turn tcp data connection from %s to %s", dataConnection.LocalAddr().String(), dataConnection.RemoteAddr().String())
@@ -91,10 +88,14 @@ func SetupTurnTCPConnection(ctx context.Context, logger DebugLogger, turnServer 
 	connectionBindRequest := ConnectionBindRequest(connectionID, username, password, nonce, realm)
 	connectionBindResponse, err := connectionBindRequest.SendAndReceive(ctx, logger, dataConnection, timeout)
 	if err != nil {
+		controlConnection.Close()
+		dataConnection.Close()
 		return "", "", nil, nil, fmt.Errorf("error on sending ConnectionBind request: %w", err)
 	}
 	if connectionBindResponse.Header.MessageType.Class == MsgTypeClassError {
-		return "", "", nil, nil, fmt.Errorf("error on ConnectionBind reposnse: %s", connectionBindResponse.GetErrorString())
+		controlConnection.Close()
+		dataConnection.Close()
+		return "", "", nil, nil, fmt.Errorf("error on ConnectionBind response: %s", connectionBindResponse.GetErrorString())
 	}
 
 	return realm, nonce, controlConnection, dataConnection, nil

@@ -34,8 +34,6 @@ func ConnectRequestAuth(username, password, nonce, realm string, target netip.Ad
 	if err != nil {
 		return nil, err
 	}
-	s.Username = username
-	s.Password = password
 	s.Header.MessageType = MessageType{
 		Class:  MsgTypeClassRequest,
 		Method: MsgTypeMethodConnect,
@@ -45,17 +43,9 @@ func ConnectRequestAuth(username, password, nonce, realm string, target netip.Ad
 		{
 			Type:  AttrXorPeerAddress,
 			Value: targetXOR,
-		}, {
-			Type:  AttrUsername,
-			Value: []byte(username),
-		}, {
-			Type:  AttrRealm,
-			Value: []byte(realm),
-		}, {
-			Type:  AttrNonce,
-			Value: []byte(nonce),
 		},
 	}
+	s.addAuth(username, password, nonce, realm)
 
 	return s, nil
 }
@@ -63,8 +53,6 @@ func ConnectRequestAuth(username, password, nonce, realm string, target netip.Ad
 // ConnectionBindRequest creates a CONNECTION BIND request
 func ConnectionBindRequest(connectionID []byte, username, password, nonce, realm string) *Stun {
 	s := newStun()
-	s.Username = username
-	s.Password = password
 	s.Header.MessageType = MessageType{
 		Class:  MsgTypeClassRequest,
 		Method: MsgTypeMethodConnectionBind,
@@ -74,17 +62,9 @@ func ConnectionBindRequest(connectionID []byte, username, password, nonce, realm
 		{
 			Type:  AttrConnectionID,
 			Value: connectionID,
-		}, {
-			Type:  AttrUsername,
-			Value: []byte(username),
-		}, {
-			Type:  AttrRealm,
-			Value: []byte(realm),
-		}, {
-			Type:  AttrNonce,
-			Value: []byte(nonce),
 		},
 	}
+	s.addAuth(username, password, nonce, realm)
 
 	return s
 }

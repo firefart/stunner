@@ -3,7 +3,6 @@ package cmd
 import (
 	"context"
 	"errors"
-	"fmt"
 	"strings"
 	"time"
 
@@ -31,11 +30,8 @@ func (opts BruteTransportOpts) Validate() error {
 	if opts.Protocol != "tcp" && opts.Protocol != "udp" {
 		return errors.New("protocol needs to be either tcp or udp")
 	}
-	if opts.Username == "" {
-		return errors.New("please supply a username")
-	}
-	if opts.Password == "" {
-		return errors.New("please supply a password")
+	if err := validateCredentials(opts.Username, opts.Password); err != nil {
+		return err
 	}
 	if opts.Log == nil {
 		return errors.New("please supply a valid logger")
@@ -50,46 +46,39 @@ func BruteTransports(ctx context.Context, opts BruteTransportOpts) error {
 	}
 
 	for i := range 256 {
-		conn, err := internal.Connect(ctx, opts.Protocol, opts.TurnServer, opts.UseTLS, opts.Timeout)
-		if err != nil {
+		if err := testTransport(ctx, opts, internal.RequestedTransport(uint32(i))); err != nil { // nolint:gosec
 			return err
 		}
+	}
+	return nil
+}
 
-		x := internal.RequestedTransport(uint32(i)) // nolint:gosec
-		allocateRequest := internal.AllocateRequest(x, internal.AllocateProtocolIgnore)
-		allocateResponse, err := allocateRequest.SendAndReceive(ctx, opts.Log, conn, opts.Timeout)
-		if err != nil {
-			return fmt.Errorf("error on sending allocate request: %w", err)
-		}
+func testTransport(ctx context.Context, opts BruteTransportOpts, x internal.RequestedTransport) error {
+	conn, err := internal.Connect(ctx, opts.Protocol, opts.TurnServer, opts.UseTLS, opts.Timeout)
+	if err != nil {
+		return err
+	}
+	defer conn.Close()
 
-		realm := string(allocateResponse.GetAttribute(internal.AttrRealm).Value)
-		nonce := string(allocateResponse.GetAttribute(internal.AttrNonce).Value)
+	_, _, err = internal.Allocate(ctx, opts.Log, conn, opts.Timeout, x, internal.AllocateProtocolIgnore, opts.Username, opts.Password)
+	var respErr *internal.ResponseError
+	if errors.As(err, &respErr) {
+		// transport is not supported
+		opts.Log.Errorf("%d %s", x, respErr.Message)
+		return nil
+	}
+	if err != nil {
+		return err
+	}
 
-		allocateRequest = internal.AllocateRequestAuth(opts.Username, opts.Password, nonce, realm, x, internal.AllocateProtocolIgnore)
-		allocateResponse, err = allocateRequest.SendAndReceive(ctx, opts.Log, conn, opts.Timeout)
-		if err != nil {
-			return fmt.Errorf("error on sending allocate request auth: %w", err)
-		}
-		if allocateResponse.Header.MessageType.Class != internal.MsgTypeClassSuccess {
-			errorCode := allocateResponse.GetAttribute(internal.AttrErrorCode).Value[4:]
-			opts.Log.Errorf("%d %s", i, string(errorCode))
-			if allocateResponse.Header.MessageType.Class != internal.MsgTypeClassError {
-				opts.Log.Infof("%d %02x", i, allocateResponse.Header.MessageType)
-			}
-		} else {
-			// valid transport found
-			switch x {
-			case internal.RequestedTransportTCP:
-				opts.Log.Infof("Found supported protocol %d which is TCP and a default protocol", i)
-			case internal.RequestedTransportUDP:
-				opts.Log.Infof("Found supported protocol %d which is UDP and a default protocol", i)
-			default:
-				opts.Log.Infof("Found non standard protocol %d", i)
-			}
-		}
-		if err := conn.Close(); err != nil {
-			return fmt.Errorf("error on closing connection: %w", err)
-		}
+	// valid transport found
+	switch x {
+	case internal.RequestedTransportTCP:
+		opts.Log.Infof("Found supported protocol %d which is TCP and a default protocol", x)
+	case internal.RequestedTransportUDP:
+		opts.Log.Infof("Found supported protocol %d which is UDP and a default protocol", x)
+	default:
+		opts.Log.Infof("Found non standard protocol %d", x)
 	}
 	return nil
 }

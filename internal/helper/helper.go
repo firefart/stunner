@@ -32,30 +32,37 @@ func RandomString(length int) string {
 	return string(b)
 }
 
-func IsPrivateIP(ip netip.Addr) bool {
-	if ip.IsGlobalUnicast() || ip.IsInterfaceLocalMulticast() ||
-		ip.IsLinkLocalMulticast() || ip.IsLinkLocalUnicast() ||
-		ip.IsLoopback() || ip.IsMulticast() || ip.IsPrivate() ||
-		ip.IsUnspecified() {
-		return true
+// RandomBytes generates n cryptographically random bytes
+func RandomBytes(n int) ([]byte, error) {
+	b := make([]byte, n)
+	if _, err := cryptorand.Read(b); err != nil {
+		return nil, err
 	}
-
-	return false
+	return b, nil
 }
 
-// RandomChannelNumber generates a random valid channel number
-// 0x4000 through 0x7FFF: These values are the allowed channel
-// numbers (16,383 possible values).
+// sharedAddressSpace is used for carrier-grade NAT and not publicly routable (RFC 6598)
+var sharedAddressSpace = netip.MustParsePrefix("100.64.0.0/10")
+
+// IsPrivateIP returns true if the IP is not a public address
+func IsPrivateIP(ip netip.Addr) bool {
+	// handle IPv4-mapped IPv6 addresses like IPv4
+	ip = ip.Unmap()
+	// do not use IsGlobalUnicast here, it also returns true for public IPs
+	return ip.IsPrivate() || ip.IsLoopback() || ip.IsLinkLocalUnicast() ||
+		ip.IsMulticast() || ip.IsUnspecified() || sharedAddressSpace.Contains(ip)
+}
+
+// RandomChannelNumber generates a random valid channel number.
+// RFC 5766 allows 0x4000 through 0x7FFF, but RFC 8656 §12 reduced this to
+// 0x4000 through 0x4FFF and servers like coturn reject everything else. So only
+// use the range that is valid in both.
 func RandomChannelNumber() ([]byte, error) {
-	token := make([]byte, 2)
-	for {
-		if _, err := cryptorand.Read(token); err != nil {
-			return nil, err
-		}
-		if token[0] >= 0x40 && token[0] <= 0x7f { // nolint: gosec
-			break
-		}
+	token, err := RandomBytes(2)
+	if err != nil {
+		return nil, err
 	}
+	token[0] = 0x40 | (token[0] & 0x0f)
 	return token, nil
 }
 

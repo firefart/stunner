@@ -40,11 +40,8 @@ func (opts TCPScannerOpts) Validate() error {
 	if opts.Protocol != "tcp" && opts.Protocol != "udp" {
 		return errors.New("protocol needs to be either tcp or udp")
 	}
-	if opts.Username == "" {
-		return errors.New("please supply a username")
-	}
-	if opts.Password == "" {
-		return errors.New("please supply a password")
+	if err := validateCredentials(opts.Username, opts.Password); err != nil {
+		return err
 	}
 	if opts.Log == nil {
 		return errors.New("please supply a valid logger")
@@ -82,6 +79,9 @@ func TCPScanner(ctx context.Context, opts TCPScannerOpts) error {
 			}
 			opts.Log.Debugf("Scanning %s:%d", ip.IP.String(), portI)
 			if err := httpScan(ctx, opts, ip.IP, uint16(portI)); err != nil {
+				if errors.Is(err, internal.ErrAuthRequired) {
+					return err
+				}
 				opts.Log.Errorf("error on running HTTP Scan for %s:%d: %v", ip.IP.String(), portI, err)
 			}
 		}
@@ -105,7 +105,8 @@ func httpScan(ctx context.Context, opts TCPScannerOpts, ip netip.Addr, port uint
 			return fmt.Errorf("error on sending TLS data: %w", err)
 		}
 		data, err := helper.ConnectionReadAll(ctx, tlsConn, opts.Timeout)
-		if err != nil {
+		// servers might keep the connection open or not close it cleanly, so use what we got
+		if err != nil && len(data) == 0 {
 			return fmt.Errorf("error on reading after sending TLS data: %w", err)
 		}
 		opts.Log.Info(string(data))
@@ -118,7 +119,8 @@ func httpScan(ctx context.Context, opts TCPScannerOpts, ip netip.Addr, port uint
 		return fmt.Errorf("error on sending data: %w", err)
 	}
 	data, err := helper.ConnectionReadAll(ctx, dataConnection, opts.Timeout)
-	if err != nil {
+	// servers might keep the connection open or not close it cleanly, so use what we got
+	if err != nil && len(data) == 0 {
 		return fmt.Errorf("error on reading after sending data: %w", err)
 	}
 	opts.Log.Info(string(data))

@@ -41,8 +41,6 @@ func AllocateRequestAuth(username, password, nonce, realm string, targetProtocol
 	binary.LittleEndian.PutUint32(transport, uint32(targetProtocol))
 
 	s := newStun()
-	s.Username = username
-	s.Password = password
 	s.Header.MessageType = MessageType{
 		Class:  MsgTypeClassRequest,
 		Method: MsgTypeMethodAllocate,
@@ -52,17 +50,9 @@ func AllocateRequestAuth(username, password, nonce, realm string, targetProtocol
 		{
 			Type:  AttrRequestedTransport,
 			Value: transport,
-		}, {
-			Type:  AttrUsername,
-			Value: []byte(username),
-		}, {
-			Type:  AttrRealm,
-			Value: []byte(realm),
-		}, {
-			Type:  AttrNonce,
-			Value: []byte(nonce),
 		},
 	}
+	s.addAuth(username, password, nonce, realm)
 
 	if allocateProtcol != AllocateProtocolIgnore {
 		s.Attributes = append(s.Attributes, Attribute{
@@ -84,8 +74,9 @@ func SendRequest(target netip.Addr, port uint16) (*Stun, error) {
 		return nil, err
 	}
 
+	// RFC 5766 §3: Send has indication-only semantics
 	s.Header.MessageType = MessageType{
-		Class:  MsgTypeClassRequest,
+		Class:  MsgTypeClassIndication,
 		Method: MsgTypeMethodSend,
 	}
 
@@ -110,8 +101,6 @@ func CreatePermissionRequest(username, password, nonce, realm string, target net
 		return nil, err
 	}
 
-	s.Username = username
-	s.Password = password
 	s.Header.MessageType = MessageType{
 		Class:  MsgTypeClassRequest,
 		Method: MsgTypeMethodCreatePermission,
@@ -121,17 +110,9 @@ func CreatePermissionRequest(username, password, nonce, realm string, target net
 		{
 			Type:  AttrXorPeerAddress,
 			Value: targetXOR,
-		}, {
-			Type:  AttrUsername,
-			Value: []byte(username),
-		}, {
-			Type:  AttrRealm,
-			Value: []byte(realm),
-		}, {
-			Type:  AttrNonce,
-			Value: []byte(nonce),
 		},
 	}
+	s.addAuth(username, password, nonce, realm)
 
 	return s, nil
 }
@@ -148,8 +129,6 @@ func ChannelBindRequest(username, password, nonce, realm string, target netip.Ad
 		return nil, fmt.Errorf("need a 2 byte channel number, got %02x", channelNumber)
 	}
 
-	s.Username = username
-	s.Password = password
 	s.Header.MessageType = MessageType{
 		Class:  MsgTypeClassRequest,
 		Method: MsgTypeMethodChannelbind,
@@ -162,17 +141,9 @@ func ChannelBindRequest(username, password, nonce, realm string, target netip.Ad
 		}, {
 			Type:  AttrXorPeerAddress,
 			Value: targetXOR,
-		}, {
-			Type:  AttrUsername,
-			Value: []byte(username),
-		}, {
-			Type:  AttrRealm,
-			Value: []byte(realm),
-		}, {
-			Type:  AttrNonce,
-			Value: []byte(nonce),
 		},
 	}
+	s.addAuth(username, password, nonce, realm)
 
 	return s, nil
 }
@@ -180,25 +151,27 @@ func ChannelBindRequest(username, password, nonce, realm string, target netip.Ad
 // RefreshRequest returns a REFRESH request
 func RefreshRequest(username, password, nonce, realm string) *Stun {
 	s := newStun()
-	s.Username = username
-	s.Password = password
 	s.Header.MessageType = MessageType{
 		Class:  MsgTypeClassRequest,
 		Method: MsgTypeMethodRefresh,
 	}
 
-	s.Attributes = []Attribute{
-		{
-			Type:  AttrUsername,
-			Value: []byte(username),
-		}, {
-			Type:  AttrRealm,
-			Value: []byte(realm),
-		}, {
-			Type:  AttrNonce,
-			Value: []byte(nonce),
-		},
-	}
+	s.addAuth(username, password, nonce, realm)
 
 	return s
+}
+
+// addAuth adds the long-term credentials to the request. Without a realm and a
+// nonce the server did not ask for authentication, so nothing is added.
+func (s *Stun) addAuth(username, password, nonce, realm string) {
+	if realm == "" && nonce == "" {
+		return
+	}
+	s.Username = username
+	s.Password = password
+	s.Attributes = append(s.Attributes,
+		Attribute{Type: AttrUsername, Value: []byte(username)},
+		Attribute{Type: AttrRealm, Value: []byte(realm)},
+		Attribute{Type: AttrNonce, Value: []byte(nonce)},
+	)
 }
