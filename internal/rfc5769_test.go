@@ -1,6 +1,8 @@
 package internal
 
 import (
+	"bytes"
+	"encoding/binary"
 	"encoding/hex"
 	"testing"
 )
@@ -141,6 +143,7 @@ func TestRFC5769_ParseRequest(t *testing.T) {
 	if string(usernameAttr.Value) != "evtj:h6vY" {
 		t.Errorf("USERNAME: expected %q, got %q", "evtj:h6vY", string(usernameAttr.Value))
 	}
+	checkShortTerm(t, raw, "VOkJxbRl1RmTxUk/WvJxBt")
 }
 
 // TestRFC5769_MagicCookieValidation verifies that fromBytes rejects packets
@@ -183,5 +186,51 @@ func TestRFC5769_TopBitsValidation(t *testing.T) {
 	_, err := fromBytes(raw)
 	if err == nil {
 		t.Error("expected error for top bits set, got nil")
+	}
+}
+
+// checkShortTerm verifies the trailing MESSAGE-INTEGRITY and FINGERPRINT of a message
+func checkShortTerm(t *testing.T, raw []byte, password string) {
+	t.Helper()
+	fpPos := len(raw) - 8
+	miPos := fpPos - 24
+	if !bytes.Equal(raw[fpPos:fpPos+4], []byte{0x80, 0x28, 0x00, 0x04}) || !bytes.Equal(raw[miPos:miPos+4], []byte{0x00, 0x08, 0x00, 0x14}) {
+		t.Fatalf("missing MESSAGE-INTEGRITY or FINGERPRINT: %x", raw)
+	}
+	if got := generateFingerprint(raw[:fpPos]); !bytes.Equal(got, raw[fpPos+4:]) {
+		t.Errorf("FINGERPRINT: expected %x, got %x", raw[fpPos+4:], got)
+	}
+	// the length for MESSAGE-INTEGRITY does not include the FINGERPRINT
+	signed := bytes.Clone(raw[:miPos])
+	binary.BigEndian.PutUint16(signed[2:4], uint16(fpPos-headerSize))
+	got, err := messageIntegrity(signed, []byte(password))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(got, raw[miPos+4:fpPos]) {
+		t.Errorf("MESSAGE-INTEGRITY: expected %x, got %x", raw[miPos+4:fpPos], got)
+	}
+}
+
+func TestICEBindingRequest(t *testing.T) {
+	t.Parallel()
+	s, err := ICEBindingRequest("remote:local", "secret")
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw, err := s.Serialize()
+	if err != nil {
+		t.Fatal(err)
+	}
+	checkShortTerm(t, raw, "secret")
+	parsed, err := fromBytes(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := string(parsed.GetAttribute(AttrUsername).Value); got != "remote:local" {
+		t.Errorf("USERNAME: got %q", got)
+	}
+	if len(parsed.GetAttribute(AttrPriority).Value) != 4 || len(parsed.GetAttribute(AttrICEControlling).Value) != 8 {
+		t.Error("missing ICE attributes")
 	}
 }

@@ -11,7 +11,7 @@ func TestRandomChannelNumber(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if channel[0] < 0x40 || channel[0] > 0x7F {
+		if channel[0] < 0x40 || channel[0] > 0x4F {
 			t.Fail()
 		}
 	}
@@ -84,22 +84,30 @@ func TestRandomStringUniqueness(t *testing.T) {
 func TestIsPrivateIP(t *testing.T) {
 	t.Parallel()
 
-	// The function checks IsGlobalUnicast, IsLoopback, IsPrivate, and several
-	// multicast/link-local categories — anything matching any of those returns true.
-	alwaysTrue := []string{
-		"127.0.0.1",   // loopback
-		"10.0.0.1",    // RFC 1918 private
-		"172.16.0.1",  // RFC 1918 private
-		"192.168.0.1", // RFC 1918 private
-		"::1",         // loopback
-		"fe80::1",     // link-local unicast
-		"8.8.8.8",     // global unicast (IsGlobalUnicast → true)
-		"2001:db8::1", // global unicast
+	tests := []struct {
+		ip   string
+		want bool
+	}{
+		{"127.0.0.1", true},
+		{"10.0.0.1", true},
+		{"172.16.0.1", true},
+		{"192.168.0.1", true},
+		{"169.254.169.254", true},  // link-local, cloud metadata
+		{"100.64.0.1", true},       // shared address space
+		{"0.0.0.0", true},          // unspecified
+		{"224.0.0.1", true},        // multicast
+		{"::1", true},              // loopback
+		{"fe80::1", true},          // link-local
+		{"fd00::1", true},          // unique local
+		{"::ffff:10.0.0.1", true},  // IPv4-mapped private
+		{"::ffff:8.8.8.8", false},  // IPv4-mapped public
+		{"8.8.8.8", false},         // public
+		{"172.32.0.1", false},      // just outside of 172.16.0.0/12
+		{"2606:4700::1111", false}, // public
 	}
-	for _, ipStr := range alwaysTrue {
-		ip := netip.MustParseAddr(ipStr)
-		if !IsPrivateIP(ip) {
-			t.Errorf("IsPrivateIP(%q): expected true, got false", ipStr)
+	for _, tt := range tests {
+		if got := IsPrivateIP(netip.MustParseAddr(tt.ip)); got != tt.want {
+			t.Errorf("IsPrivateIP(%q): expected %v, got %v", tt.ip, tt.want, got)
 		}
 	}
 }

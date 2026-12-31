@@ -1,101 +1,96 @@
 package helper
 
 import (
-	"bufio"
 	"context"
 	"errors"
 	"fmt"
 	"io"
 	"net"
+	"strings"
 	"time"
 )
 
 var ErrTimeout = errors.New("timeout occurred. you can try to increase the timeout if the server responds too slowly")
 
-// ConnectionReadAll reads all data from a connection
+const (
+	// maxDatagramSize is the maximum size of a single UDP datagram
+	maxDatagramSize = 65535
+	// maxReadAllSize limits the data ConnectionReadAll keeps in memory
+	maxReadAllSize = 1024 * 1024
+)
+
+// IsDatagram returns true if the connection preserves message boundaries (UDP and DTLS)
+func IsDatagram(conn net.Conn) bool {
+	addr := conn.LocalAddr()
+	return addr != nil && strings.HasPrefix(addr.Network(), "udp")
+}
+
+// ConnectionReadAll reads from a stream connection until the remote closes it,
+// the timeout is reached or 1 MiB was read. Data received before an error is
+// returned together with the error so the caller can still use it.
 func ConnectionReadAll(ctx context.Context, conn net.Conn, timeout time.Duration) ([]byte, error) {
-	// need this otherwise the read call is blocking forever
-	if err := conn.SetReadDeadline(time.Now().Add(timeout)); err != nil {
-		return nil, fmt.Errorf("could not set read deadline: %w", err)
+	if err := prepareRead(ctx, conn, timeout); err != nil {
+		return nil, err
 	}
-	return connectionRead(ctx, bufio.NewReader(conn), nil, timeout)
+	data, err := io.ReadAll(io.LimitReader(conn, maxReadAllSize))
+	return data, convertTimeout(err)
 }
 
-// ConnectionRead reads the data from the connection up to maxSizeToRead
-func ConnectionRead(ctx context.Context, r *bufio.Reader, maxSizeToRead int, timeout time.Duration) ([]byte, error) {
-	return connectionRead(ctx, r, &maxSizeToRead, timeout)
+// ConnectionReadFull reads exactly size bytes from a stream connection. It never
+// consumes more than that so following data can be read by later calls.
+func ConnectionReadFull(ctx context.Context, conn net.Conn, size int, timeout time.Duration) ([]byte, error) {
+	if err := prepareRead(ctx, conn, timeout); err != nil {
+		return nil, err
+	}
+	buf := make([]byte, size)
+	if _, err := io.ReadFull(conn, buf); err != nil {
+		return nil, convertTimeout(err)
+	}
+	return buf, nil
 }
 
-func connectionRead(ctx context.Context, r *bufio.Reader, maxSizeToRead *int, timeout time.Duration) ([]byte, error) {
-	var ret []byte
-
-	ctx, cancel := context.WithTimeout(ctx, timeout)
-	defer cancel()
-
-	bufLen := 1024
-	if maxSizeToRead != nil && *maxSizeToRead < bufLen {
-		bufLen = *maxSizeToRead
+// ConnectionReadDatagram reads a single datagram from a UDP or DTLS connection
+func ConnectionReadDatagram(ctx context.Context, conn net.Conn, timeout time.Duration) ([]byte, error) {
+	if err := prepareRead(ctx, conn, timeout); err != nil {
+		return nil, err
 	}
-
-	buf := make([]byte, bufLen)
-	alreadyRead := 0
-	for {
-		select {
-		case <-ctx.Done():
-			return nil, ctx.Err()
-		default:
-			i, err := r.Read(buf)
-			if err != nil {
-				if err != io.EOF {
-					// also return read data on timeout so caller can use it
-					var netErr net.Error
-					if errors.As(err, &netErr) && netErr.Timeout() {
-						return ret, ErrTimeout
-					}
-					return nil, err
-				}
-				return ret, nil
-			}
-			alreadyRead += i
-			ret = append(ret, buf[:i]...)
-			// we've read all data, bail out
-			if i < bufLen || (maxSizeToRead != nil && (alreadyRead >= *maxSizeToRead)) {
-				return ret, nil
-			}
-		}
+	buf := make([]byte, maxDatagramSize)
+	n, err := conn.Read(buf)
+	if err != nil {
+		return nil, convertTimeout(err)
 	}
+	return buf[:n], nil
 }
 
 // ConnectionWrite makes sure to write all data to a connection
 func ConnectionWrite(ctx context.Context, conn net.Conn, data []byte, timeout time.Duration) error {
-	toWriteLeft := len(data)
-	written := 0
-	var err error
-
-	ctx, cancel := context.WithTimeout(ctx, timeout)
-	defer cancel()
-
-	// need this otherwise the read call is blocking forever
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	// need this otherwise the write call is blocking forever
 	if err := conn.SetWriteDeadline(time.Now().Add(timeout)); err != nil {
 		return fmt.Errorf("could not set write deadline: %w", err)
 	}
+	// net.Conn.Write always returns an error on short writes
+	_, err := conn.Write(data)
+	return convertTimeout(err)
+}
 
-	for {
-		select {
-		case <-ctx.Done():
-			return ctx.Err()
-		default:
-			written, err = conn.Write(data[written:toWriteLeft])
-			if err != nil {
-				var netErr net.Error
-				if errors.As(err, &netErr) && netErr.Timeout() {
-					return ErrTimeout
-				}
-			}
-			if written == toWriteLeft {
-				return nil
-			}
-			toWriteLeft -= written
-		}
+func prepareRead(ctx context.Context, conn net.Conn, timeout time.Duration) error {
+	if err := ctx.Err(); err != nil {
+		return err
 	}
+	// need this otherwise the read call is blocking forever
+	if err := conn.SetReadDeadline(time.Now().Add(timeout)); err != nil {
+		return fmt.Errorf("could not set read deadline: %w", err)
+	}
+	return nil
+}
+
+func convertTimeout(err error) error {
+	var netErr net.Error
+	if errors.As(err, &netErr) && netErr.Timeout() {
+		return ErrTimeout
+	}
+	return err
 }

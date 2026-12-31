@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/netip"
 	"strings"
 	"time"
 
@@ -18,6 +19,9 @@ type InfoOpts struct {
 	Protocol   string
 	Timeout    time.Duration
 	Log        *logrus.Logger
+	// ICEUsername and ICEPassword are optional and turn the STUN binding request into an ICE connectivity check
+	ICEUsername string
+	ICEPassword string // nolint:gosec
 }
 
 func (opts InfoOpts) Validate() error {
@@ -33,6 +37,13 @@ func (opts InfoOpts) Validate() error {
 	if opts.Log == nil {
 		return errors.New("please supply a valid logger")
 	}
+	if (opts.ICEUsername == "") != (opts.ICEPassword == "") {
+		return errors.New("the ICE username and the ICE password need to be supplied together")
+	}
+	if opts.ICEUsername != "" && opts.Protocol != "udp" {
+		// ICE over TCP uses a different framing (RFC 4571)
+		return errors.New("ICE is only supported with udp")
+	}
 
 	return nil
 }
@@ -43,8 +54,12 @@ func Info(ctx context.Context, opts InfoOpts) error {
 	}
 
 	if attr, err := testStun(ctx, opts); err != nil {
-		opts.Log.Debugf("STUN error: %v", err)
-		opts.Log.Error("this server does not support the STUN protocol")
+		if opts.ICEUsername != "" {
+			opts.Log.Errorf("the ICE connectivity check failed: %v", err)
+		} else {
+			opts.Log.Debugf("STUN error: %v", err)
+			opts.Log.Error("this server does not support the STUN protocol")
+		}
 	} else {
 		opts.Log.Info("this server supports the STUN protocol")
 		printAttributes(opts, attr)
@@ -77,6 +92,12 @@ func testStun(ctx context.Context, opts InfoOpts) ([]internal.Attribute, error) 
 	defer conn.Close()
 
 	bindingRequest := internal.BindingRequest()
+	if opts.ICEUsername != "" {
+		bindingRequest, err = internal.ICEBindingRequest(opts.ICEUsername, opts.ICEPassword)
+		if err != nil {
+			return nil, err
+		}
+	}
 	bindingResponse, err := bindingRequest.SendAndReceive(ctx, opts.Log, conn, opts.Timeout)
 	if err != nil {
 		return nil, fmt.Errorf("error on sending binding request: %w", err)
@@ -100,8 +121,8 @@ func testTurn(ctx context.Context, opts InfoOpts, proto internal.RequestedTransp
 	if err != nil {
 		return nil, fmt.Errorf("error on sending allocate request: %w", err)
 	}
-	if allocateResponse.Header.MessageType.Class != internal.MsgTypeClassError {
-		return nil, errors.New("MessageClass is not Error (should be not authenticated)")
+	if allocateResponse.Header.MessageType.Class == internal.MsgTypeClassSuccess {
+		opts.Log.Warnf("this server allows TURN %s allocations without authentication!", internal.RequestedTransportString(proto))
 	}
 
 	return allocateResponse.Attributes, nil
@@ -116,7 +137,8 @@ func printAttributes(opts InfoOpts, attr []internal.Attribute) {
 
 	for _, a := range attr {
 		// do not print common protocol related attributes
-		if a.Type == internal.AttrNonce || a.Type == internal.AttrErrorCode || a.Type == internal.AttrFingerprint || a.Type == internal.AttrXorMappedAddress || a.Type == internal.AttrMappedAddress {
+		if a.Type == internal.AttrNonce || a.Type == internal.AttrErrorCode || a.Type == internal.AttrFingerprint || a.Type == internal.AttrXorMappedAddress || a.Type == internal.AttrMappedAddress ||
+			a.Type == internal.AttrXorRelayedAddress || a.Type == internal.AttrLifetime || a.Type == internal.AttrMessageIntegrity {
 			continue
 		}
 
@@ -128,13 +150,13 @@ func printAttributes(opts InfoOpts, attr []internal.Attribute) {
 
 		value := string(a.Value)
 		// checks for old RFC5780 but still implemented (for example in coturn)
-		if a.Type == internal.AttrResponseOrigin || a.Type == internal.AttrOtherAddress {
+		if a.Type == internal.AttrResponseOrigin || a.Type == internal.AttrOtherAddress || a.Type == internal.AttrAlternateServer {
 			tmpIP, tmpPort, err := internal.ParseMappedAdress(a.Value)
 			if err != nil {
 				opts.Log.Errorf("could not parse mapped address: %02x %v", a.Value, err)
 				continue
 			}
-			value = fmt.Sprintf("%s:%d", tmpIP.String(), tmpPort)
+			value = netip.AddrPortFrom(*tmpIP, tmpPort).String()
 		}
 
 		humanName := internal.AttributeTypeString(a.Type)

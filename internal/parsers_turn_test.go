@@ -52,6 +52,12 @@ func TestExtractChannelData(t *testing.T) {
 			wantChannel: []byte{0x40, 0x01},
 			wantData:    []byte{0xDE, 0xAD, 0xBE},
 		},
+		{
+			name:        "valid UDP packet without padding",
+			input:       []byte{0x40, 0x01, 0x00, 0x03, 0xDE, 0xAD, 0xBE},
+			wantChannel: []byte{0x40, 0x01},
+			wantData:    []byte{0xDE, 0xAD, 0xBE},
+		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {

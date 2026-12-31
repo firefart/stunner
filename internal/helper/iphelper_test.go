@@ -125,3 +125,18 @@ func TestGenerateSinglePrivateIPs(t *testing.T) {
 		t.Errorf("last IP: expected 10.0.0.3, got %s", ips[3].String())
 	}
 }
+
+func TestIPIteratorCIDRHostBits(t *testing.T) {
+	t.Parallel()
+
+	var got []string
+	for ip := range IPIterator([]string{"192.168.0.2/30"}) {
+		if ip.Error != nil {
+			t.Fatalf("unexpected error: %v", ip.Error)
+		}
+		got = append(got, ip.IP.String())
+	}
+	if len(got) != 4 || got[0] != "192.168.0.0" {
+		t.Errorf("expected the whole /30, got %v", got)
+	}
+}

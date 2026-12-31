@@ -1,6 +1,7 @@
 package internal
 
 import (
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"strings"
@@ -82,11 +83,6 @@ func (s *Stun) Serialize() ([]byte, error) {
 		attributes = append(attributes, make([]byte, messageIntegritySize)...)
 	}
 
-	// fingerprintPos := len(attributes)
-	// attributes = append(attributes, PutUint16(AttrFingerprint.Value())...)
-	// attributes = append(attributes, PutUint16(fingerPrintSize)...)
-	// attributes = append(attributes, []byte("!!!!")...)
-
 	var buf []byte
 	buf = append(buf, s.Header.MessageType.Serialize()...)
 	// Length
@@ -101,21 +97,32 @@ func (s *Stun) Serialize() ([]byte, error) {
 	buf = append(buf, attributes...)
 
 	if authenticated {
-		realm := string(s.GetAttribute(AttrRealm).Value)
 		// update message integrity
 		// buffer needs to be without message integrity and fingerprint, but the length needs to be correct
-		messageInt, err := calculateMessageIntegrity(buf[:integrityPos+headerSize], s.Username, realm, s.Password)
+		var messageInt []byte
+		var err error
+		if s.ShortTermAuth {
+			messageInt, err = messageIntegrity(buf[:integrityPos+headerSize], []byte(s.Password))
+		} else {
+			realm := string(s.GetAttribute(AttrRealm).Value)
+			messageInt, err = calculateMessageIntegrity(buf[:integrityPos+headerSize], s.Username, realm, s.Password)
+		}
 		if err != nil {
 			return nil, err
 		}
 		copy(buf[headerSize+integrityPos+4:headerSize+integrityPos+4+messageIntegritySize], messageInt)
 	}
 
-	// Fingerprint
-	// fingerPrint := generateFingerprint(buf[:fingerprintPos+headerSize])
-	// buf = bytes.ReplaceAll(buf, []byte("!!!!"), fingerPrint)
+	if s.Fingerprint {
+		// the length needs to include the fingerprint, but MESSAGE-INTEGRITY is
+		// calculated without it. So this needs to be the last step.
+		binary.BigEndian.PutUint16(buf[2:4], uint16(len(attributes)+4+fingerPrintSize)) // nolint:gosec
+		crc := generateFingerprint(buf)
+		buf = append(buf, helper.PutUint16(AttrFingerprint.Value())...)
+		buf = append(buf, helper.PutUint16(fingerPrintSize)...)
+		buf = append(buf, crc...)
+	}
 
-	// trim buffer
 	return buf, nil
 }
 

@@ -33,11 +33,8 @@ func (opts SocksOpts) Validate() error {
 	if opts.Protocol != "tcp" && opts.Protocol != "udp" {
 		return errors.New("protocol needs to be either tcp or udp")
 	}
-	if opts.Username == "" {
-		return errors.New("please supply a username")
-	}
-	if opts.Password == "" {
-		return errors.New("please supply a password")
+	if err := validateCredentials(opts.Username, opts.Password); err != nil {
+		return err
 	}
 	if opts.Log == nil {
 		return errors.New("please supply a valid logger")

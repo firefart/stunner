@@ -34,6 +34,8 @@ func TestInfoOptsValidate(t *testing.T) {
 		{"no port", InfoOpts{TurnServer: "127.0.0.1", Protocol: "udp", Log: log}},
 		{"invalid protocol", InfoOpts{TurnServer: "127.0.0.1:3478", Protocol: "quic", Log: log}},
 		{"nil logger", InfoOpts{TurnServer: "127.0.0.1:3478", Protocol: "udp"}},
+		{"ice username only", InfoOpts{TurnServer: "127.0.0.1:3478", Protocol: "udp", ICEUsername: "a:b", Log: log}},
+		{"ice over tcp", InfoOpts{TurnServer: "127.0.0.1:3478", Protocol: "tcp", ICEUsername: "a:b", ICEPassword: "p", Log: log}},
 	}
 	for _, tt := range cases {
 		t.Run(tt.name, func(t *testing.T) {
@@ -290,5 +292,13 @@ func TestMemoryleakOptsValidate(t *testing.T) {
 				t.Error("expected validation error, got nil")
 			}
 		})
+	}
+}
+
+func TestValidateCredentialsOptional(t *testing.T) {
+	t.Parallel()
+	opts := RangeScanOpts{TurnServer: "127.0.0.1:3478", Protocol: "udp", Log: newTestLogger()}
+	if err := opts.Validate(); err != nil {
+		t.Errorf("credentials should be optional, got: %v", err)
 	}
 }

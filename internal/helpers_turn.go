@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"context"
 	"encoding/binary"
-	"errors"
 	"fmt"
 	"net"
 	"net/netip"
@@ -125,10 +124,11 @@ func ConvertXORAddr(input []byte, transactionID string) (string, uint16, error) 
 // SetupTurnConnection executes the following:
 //
 //	Allocate Unauth (to get realm and nonce)
-//	Allocate Auth
+//	Allocate Auth (only if the server requires authentication)
 //	CreatePermission
 //
-// it returns the connection, the realm, the nonce and an error
+// it returns the connection, the realm, the nonce and an error. Realm and nonce
+// are empty if the server does not require authentication.
 func SetupTurnConnection(ctx context.Context, logger DebugLogger, connectProtocol string, turnServer string, useTLS bool, timeout time.Duration, targetHost netip.Addr, targetPort uint16, username, password string) (net.Conn, string, string, error) {
 	remote, err := Connect(ctx, connectProtocol, turnServer, useTLS, timeout)
 	if err != nil {
@@ -140,30 +140,12 @@ func SetupTurnConnection(ctx context.Context, logger DebugLogger, connectProtoco
 		addressFamily = AllocateProtocolIPv6
 	}
 
-	allocateRequest := AllocateRequest(RequestedTransportUDP, addressFamily)
-	allocateResponse, err := allocateRequest.SendAndReceive(ctx, logger, remote, timeout)
+	realm, nonce, err := Allocate(ctx, logger, remote, timeout, RequestedTransportUDP, addressFamily, username, password)
 	if err != nil {
 		remote.Close()
-		return nil, "", "", fmt.Errorf("error on sending AllocateRequest: %w", err)
-	}
-	if allocateResponse.Header.MessageType.Class != MsgTypeClassError {
-		remote.Close()
-		return nil, "", "", errors.New("MessageClass is not Error (should be not authenticated)")
+		return nil, "", "", err
 	}
 
-	realm := string(allocateResponse.GetAttribute(AttrRealm).Value)
-	nonce := string(allocateResponse.GetAttribute(AttrNonce).Value)
-
-	allocateRequest = AllocateRequestAuth(username, password, nonce, realm, RequestedTransportUDP, addressFamily)
-	allocateResponse, err = allocateRequest.SendAndReceive(ctx, logger, remote, timeout)
-	if err != nil {
-		remote.Close()
-		return nil, "", "", fmt.Errorf("error on sending AllocateRequest Auth: %w", err)
-	}
-	if allocateResponse.Header.MessageType.Class == MsgTypeClassError {
-		remote.Close()
-		return nil, "", "", fmt.Errorf("error on AllocateRequest Auth: %s", allocateResponse.GetErrorString())
-	}
 	permissionRequest, err := CreatePermissionRequest(username, password, nonce, realm, targetHost, targetPort)
 	if err != nil {
 		remote.Close()

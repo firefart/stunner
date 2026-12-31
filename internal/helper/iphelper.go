@@ -45,7 +45,8 @@ func IPIterator(ranges []string) <-chan IP {
 }
 
 func GenerateSinglePrivateIPs(prefix netip.Prefix, c chan<- IP) {
-	ip := prefix.Addr()
+	// start at the network address, even if the prefix has host bits set
+	ip := prefix.Masked().Addr()
 	for {
 		// loop until ip is out of range
 		if !prefix.Contains(ip) {

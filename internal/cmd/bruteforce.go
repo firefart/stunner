@@ -82,6 +82,9 @@ func testPassword(ctx context.Context, opts BruteforceOpts, password string) err
 	if err != nil {
 		return fmt.Errorf("error on sending AllocateRequest: %w", err)
 	}
+	if allocateResponse.Header.MessageType.Class == internal.MsgTypeClassSuccess {
+		return errors.New("server does not require authentication, no need to bruteforce")
+	}
 	if allocateResponse.Header.MessageType.Class != internal.MsgTypeClassError {
 		return errors.New("MessageClass is not Error (should be not authenticated)")
 	}
@@ -103,7 +106,7 @@ func testPassword(ctx context.Context, opts BruteforceOpts, password string) err
 	if len(errAttr.Value) >= 4 {
 		parsedErr := internal.ParseError(errAttr.Value)
 		if parsedErr.ErrorCode != internal.ErrorUnauthorized {
-			opts.Log.Errorf("Unknown error: %s", parsedErr.ErrorText)
+			opts.Log.Errorf("Unknown error: %s", allocateResponse.GetErrorString())
 		}
 	} else if len(errAttr.Value) > 0 {
 		opts.Log.Errorf("Unknown error: malformed ERROR-CODE attribute: %x", errAttr.Value)

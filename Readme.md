@@ -11,7 +11,7 @@ vulnerabilities: [https://firefart.at/post/multiple_vulnerabilities_cisco_expres
 
 To get the required username and password you need to fetch them using an out-of-band method like sniffing the Connect
 request from a web browser with Burp. I added an [example workflow](#example-workflow) at the bottom of the readme on
-how you would test such a server.
+how you would test such a server. If the server does not require authentication you can omit the username and password.
 
 # LICENSE
 
@@ -42,7 +42,10 @@ software.
 --debug, -d                   enable debug output (default: false)
 --turnserver value, -s value  turn server to connect to in the format host:port
 --tls                         Use TLS/DTLS on connecting to the STUN or TURN server (default: false)
+--protocol value              protocol to use when connecting to the TURN server. Supported values: tcp and udp (default: "udp")
 --timeout value               connect timeout to turn server (default: 1s)
+--ice-username value          ICE username (remote ufrag:local ufrag) to send in the STUN binding request
+--ice-password value          ICE password (ice-pwd of the remote SDP) that belongs to the ICE username
 --help, -h                    show help (default: false)
 ```
 
@@ -50,6 +53,15 @@ software.
 
 ```bash
 ./stunner info -s x.x.x.x:443
+```
+
+Some servers like the Jitsi Videobridge ignore plain STUN requests and only answer ICE connectivity checks. The values
+for these are part of the SDP (`ice-ufrag` and `ice-pwd`) exchanged on joining a session. They are only valid for this
+session. The username consists of the `ice-ufrag` of the server and the one of the client separated by a colon, the
+password is the `ice-pwd` of the server.
+
+```bash
+./stunner info -s x.x.x.x:10000 --ice-username serverufrag:clientufrag --ice-password serverpwd
 ```
 
 ## range-scan
@@ -66,8 +78,8 @@ provided commands. If an ip is reachable it means the TURN server will forward t
 --tls                         Use TLS/DTLS on connecting to the STUN or TURN server (default: false)
 --protocol value              protocol to use when connecting to the TURN server. Supported values: tcp and udp (default: "udp")
 --timeout value               connect timeout to turn server (default: 1s)
---username value, -u value    username for the turn server
---password value, -p value    password for the turn server
+--username value, -u value    username for the turn server. Not needed if the server does not require authentication
+--password value, -p value    password for the turn server. Not needed if the server does not require authentication
 --help, -h                    show help (default: false)
 ```
 
@@ -102,8 +114,8 @@ addresses. Please be aware that this module can only relay TCP traffic.
 --tls                         Use TLS/DTLS on connecting to the STUN or TURN server (default: false)
 --protocol value              protocol to use when connecting to the TURN server. Supported values: tcp and udp (default: "udp")
 --timeout value               connect timeout to turn server (default: 1s)
---username value, -u value    username for the turn server
---password value, -p value    password for the turn server
+--username value, -u value    username for the turn server. Not needed if the server does not require authentication
+--password value, -p value    password for the turn server. Not needed if the server does not require authentication
 --listen value, -l value      Address and port to listen on (default: "127.0.0.1:1080")
 --drop-public, -x             Drop requests to public IPs. This is handy if the target can not connect to the internet and your browser want's to check TLS certificates via the connection. (default: true)
 --help, -h                    show help (default: false)
@@ -147,8 +159,8 @@ return the defaults.
 --tls                         Use TLS/DTLS on connecting to the STUN or TURN server (default: false)
 --protocol value              protocol to use when connecting to the TURN server. Supported values: tcp and udp (default: "udp")
 --timeout value               connect timeout to turn server (default: 1s)
---username value, -u value    username for the turn server
---password value, -p value    password for the turn server
+--username value, -u value    username for the turn server. Not needed if the server does not require authentication
+--password value, -p value    password for the turn server. Not needed if the server does not require authentication
 --help, -h                    show help (default: false)
 ```
 
@@ -199,8 +211,8 @@ cisco it only leaked memory of the current session.
 --tls                         Use TLS/DTLS on connecting to the STUN or TURN server (default: false)
 --protocol value              protocol to use when connecting to the TURN server. Supported values: tcp and udp (default: "udp")
 --timeout value               connect timeout to turn server (default: 1s)
---username value, -u value    username for the turn server
---password value, -p value    password for the turn server
+--username value, -u value    username for the turn server. Not needed if the server does not require authentication
+--password value, -p value    password for the turn server. Not needed if the server does not require authentication
 --target value, -t value      Target to leak memory to in the form host:port. Should be a public server under your control
 --size value                  Size of the buffer to leak (default: 35510)
 --help, -h                    show help (default: false)
@@ -239,8 +251,8 @@ name that will be resolved on each IP. For the domain name you can for example u
 --tls                         Use TLS/DTLS on connecting to the STUN or TURN server (default: false)
 --protocol value              protocol to use when connecting to the TURN server. Supported values: tcp and udp (default: "udp")
 --timeout value               connect timeout to turn server (default: 1s)
---username value, -u value    username for the turn server
---password value, -p value    password for the turn server
+--username value, -u value    username for the turn server. Not needed if the server does not require authentication
+--password value, -p value    password for the turn server. Not needed if the server does not require authentication
 --community-string value      SNMP community string to use for scanning (default: "public")
 --domain value                domain name to resolve on internal DNS servers during scanning
 --ip value                    Scan single IP instead of whole private range. If left empty all private ranges are scanned. Accepts single IPs or CIDR format.  (accepts multiple inputs)
@@ -265,8 +277,8 @@ Same as `udp-scanner` but sends out HTTP requests to the specified ports (HTTPS 
 --tls                         Use TLS/DTLS on connecting to the STUN or TURN server (default: false)
 --protocol value              protocol to use when connecting to the TURN server. Supported values: tcp and udp (default: "udp")
 --timeout value               connect timeout to turn server (default: 1s)
---username value, -u value    username for the turn server
---password value, -p value    password for the turn server
+--username value, -u value    username for the turn server. Not needed if the server does not require authentication
+--password value, -p value    password for the turn server. Not needed if the server does not require authentication
 --ports value                 Ports to check (default: "80,443,8080,8081")
 --ip value                    Scan single IP instead of whole private range. If left empty all private ranges are scanned. Accepts single IPs or CIDR format.  (accepts multiple inputs)
 --help, -h                    show help (default: false)

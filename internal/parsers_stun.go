@@ -8,18 +8,10 @@ import (
 
 // fromBytes creates a STUN object from a byte slice
 func fromBytes(data []byte) (*Stun, error) {
+	if err := validateHeader(data); err != nil {
+		return nil, err
+	}
 	t := new(Stun)
-	if len(data) < headerSize {
-		return nil, fmt.Errorf("invalid STUN packet: packet data: %x", data)
-	}
-	// RFC 5389 §6: top two bits of the first byte must be zero
-	if data[0]&0xC0 != 0 {
-		return nil, fmt.Errorf("invalid STUN packet: top two bits must be zero, got %02x", data[0])
-	}
-	// RFC 5389 §6: magic cookie must be 0x2112A442
-	if !bytes.Equal(data[4:8], MagicCookie) {
-		return nil, fmt.Errorf("invalid STUN packet: missing magic cookie, got %02x", data[4:8])
-	}
 	headerRaw := data[0:headerSize]
 	t.Header = parseHeader(headerRaw)
 	expectedPacketSize := int(t.Header.MessageLength) + headerSize
@@ -33,6 +25,22 @@ func fromBytes(data []byte) (*Stun, error) {
 	attributesRaw := data[headerSize:expectedPacketSize]
 	t.Attributes = parseAttributes(attributesRaw)
 	return t, nil
+}
+
+// validateHeader checks if the data starts with a valid STUN header
+func validateHeader(data []byte) error {
+	if len(data) < headerSize {
+		return fmt.Errorf("invalid STUN packet: packet data: %x", data)
+	}
+	// RFC 5389 §6: top two bits of the first byte must be zero
+	if data[0]&0xC0 != 0 {
+		return fmt.Errorf("invalid STUN packet: top two bits must be zero, got %02x", data[0])
+	}
+	// RFC 5389 §6: magic cookie must be 0x2112A442
+	if !bytes.Equal(data[4:8], MagicCookie) {
+		return fmt.Errorf("invalid STUN packet: missing magic cookie, got %02x", data[4:8])
+	}
+	return nil
 }
 
 func parseHeader(header []byte) Header {

@@ -14,7 +14,6 @@ const (
 	messageIntegritySize = 20
 )
 
-// nolint:unused
 const fingerPrintSize = 4
 
 // MagicCookie is the fixed value according to the rfc
@@ -27,6 +26,10 @@ type Stun struct {
 	Username   string
 	Password   string // nolint:gosec
 	Log        DebugLogger
+	// ShortTermAuth uses the password directly as the key for MESSAGE-INTEGRITY (RFC 5389 §15.4)
+	ShortTermAuth bool
+	// Fingerprint adds the FINGERPRINT attribute
+	Fingerprint bool
 }
 
 // RequestedTransport represents the requested transport
@@ -87,7 +90,8 @@ func (m MessageType) Serialize() []byte {
 
 func (m MessageType) toUint16() uint16 {
 	class := ((uint16(m.Class) & 0x02) << 7) | ((uint16(m.Class) & 0x01) << 4)
-	method := uint16(m.Method) & 0x3EEF
+	// the method bits are interleaved with the class bits
+	method := (uint16(m.Method) & 0x000F) | ((uint16(m.Method) & 0x0070) << 1) | ((uint16(m.Method) & 0x0F80) << 2)
 	return class | method
 }
 
@@ -295,6 +299,12 @@ const (
 	// AttrFingerprint https://tools.ietf.org/html/rfc5389#section-15.5
 	AttrFingerprint AttributeType = 0x8028
 
+	// ICE https://datatracker.ietf.org/doc/html/rfc8445#section-16.1
+	AttrPriority       AttributeType = 0x0024
+	AttrUseCandidate   AttributeType = 0x0025
+	AttrICEControlled  AttributeType = 0x8029
+	AttrICEControlling AttributeType = 0x802a
+
 	// old RFC5780 https://www.rfc-editor.org/rfc/rfc5780#section-7
 	AttrChangeRequest  AttributeType = 0x0003
 	AttrPadding        AttributeType = 0x0026
@@ -316,6 +326,10 @@ var attrNames = map[AttributeType]string{ // nolint:exhaustive
 	AttrSoftware:               "SOFTWARE",
 	AttrAlternateServer:        "ALTERNATE-SERVER",
 	AttrFingerprint:            "FINGERPRINT",
+	AttrPriority:               "PRIORITY",
+	AttrUseCandidate:           "USE-CANDIDATE",
+	AttrICEControlled:          "ICE-CONTROLLED",
+	AttrICEControlling:         "ICE-CONTROLLING",
 	AttrChangeRequest:          "CHANGE-REQUEST",
 	AttrPadding:                "PADDING",
 	AttrResponsePort:           "RESPONSE-PORT",
@@ -344,7 +358,8 @@ func ParseError(buf []byte) Error {
 	if len(buf) < 4 {
 		return Error{}
 	}
-	errorCode := int(buf[2])*100 + int(buf[3])
+	// only the lower 3 bits are the class, the rest is reserved
+	errorCode := int(buf[2]&0x07)*100 + int(buf[3])
 	errorText := buf[4:]
 	return Error{
 		ErrorCode: ErrorCode(errorCode), // nolint:gosec

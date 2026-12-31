@@ -15,6 +15,7 @@ package main
 import (
 	"errors"
 	"fmt"
+	"math"
 	"net"
 	"net/netip"
 	"os"
@@ -55,6 +56,8 @@ func main() {
 					&cli.BoolFlag{Name: "tls", Value: false, Usage: "Use TLS/DTLS on connecting to the STUN or TURN server"},
 					&cli.StringFlag{Name: "protocol", Value: "udp", Usage: "protocol to use when connecting to the TURN server. Supported values: tcp and udp"},
 					&cli.DurationFlag{Name: "timeout", Value: 2 * time.Second, Usage: "connect timeout to turn server"},
+					&cli.StringFlag{Name: "ice-username", Usage: "ICE username (remote ufrag:local ufrag) to send in the STUN binding request. Needed for servers that only answer ICE connectivity checks like the Jitsi Videobridge"},
+					&cli.StringFlag{Name: "ice-password", Usage: "ICE password (ice-pwd of the remote SDP) that belongs to the ICE username"},
 				},
 				Before: func(ctx *cli.Context) error {
 					if ctx.Bool("debug") {
@@ -68,11 +71,13 @@ func main() {
 					protocol := c.String("protocol")
 					timeout := c.Duration("timeout")
 					return cmd.Info(c.Context, cmd.InfoOpts{
-						TurnServer: turnServer,
-						UseTLS:     useTLS,
-						Protocol:   protocol,
-						Log:        log,
-						Timeout:    timeout,
+						TurnServer:  turnServer,
+						UseTLS:      useTLS,
+						Protocol:    protocol,
+						Log:         log,
+						Timeout:     timeout,
+						ICEUsername: c.String("ice-username"),
+						ICEPassword: c.String("ice-password"),
 					})
 				},
 			},
@@ -89,8 +94,8 @@ func main() {
 					&cli.BoolFlag{Name: "tls", Value: false, Usage: "Use TLS/DTLS on connecting to the STUN or TURN server"},
 					&cli.StringFlag{Name: "protocol", Value: "udp", Usage: "protocol to use when connecting to the TURN server. Supported values: tcp and udp"},
 					&cli.DurationFlag{Name: "timeout", Value: 2 * time.Second, Usage: "connect timeout to turn server"},
-					&cli.StringFlag{Name: "username", Aliases: []string{"u"}, Required: true, Usage: "username for the turn server"},
-					&cli.StringFlag{Name: "password", Aliases: []string{"p"}, Required: true, Usage: "password for the turn server"},
+					&cli.StringFlag{Name: "username", Aliases: []string{"u"}, Usage: "username for the turn server. Not needed if the server does not require authentication"},
+					&cli.StringFlag{Name: "password", Aliases: []string{"p"}, Usage: "password for the turn server. Not needed if the server does not require authentication"},
 				},
 				Before: func(ctx *cli.Context) error {
 					if ctx.Bool("debug") {
@@ -171,8 +176,8 @@ func main() {
 					&cli.BoolFlag{Name: "tls", Value: false, Usage: "Use TLS/DTLS on connecting to the STUN or TURN server"},
 					&cli.StringFlag{Name: "protocol", Value: "udp", Usage: "protocol to use when connecting to the TURN server. Supported values: tcp and udp"},
 					&cli.DurationFlag{Name: "timeout", Value: 2 * time.Second, Usage: "connect timeout to turn server"},
-					&cli.StringFlag{Name: "username", Aliases: []string{"u"}, Required: true, Usage: "username for the turn server"},
-					&cli.StringFlag{Name: "password", Aliases: []string{"p"}, Required: true, Usage: "password for the turn server"},
+					&cli.StringFlag{Name: "username", Aliases: []string{"u"}, Usage: "username for the turn server. Not needed if the server does not require authentication"},
+					&cli.StringFlag{Name: "password", Aliases: []string{"p"}, Usage: "password for the turn server. Not needed if the server does not require authentication"},
 					&cli.StringFlag{Name: "target", Aliases: []string{"t"}, Required: true, Usage: "Target to leak memory to in the form host:port. Should be a public server under your control"},
 					&cli.UintFlag{Name: "size", Value: 35510, Usage: "Size of the buffer to leak"},
 				},
@@ -208,6 +213,9 @@ func main() {
 					}
 
 					size := c.Uint("size")
+					if size > math.MaxUint16 {
+						return fmt.Errorf("size %d is too big, maximum is %d", size, math.MaxUint16)
+					}
 					return cmd.MemoryLeak(c.Context, cmd.MemoryleakOpts{
 						TurnServer: turnServer,
 						UseTLS:     useTLS,
@@ -234,8 +242,8 @@ func main() {
 					&cli.BoolFlag{Name: "tls", Value: false, Usage: "Use TLS/DTLS on connecting to the STUN or TURN server"},
 					&cli.StringFlag{Name: "protocol", Value: "udp", Usage: "protocol to use when connecting to the TURN server. Supported values: tcp and udp"},
 					&cli.DurationFlag{Name: "timeout", Value: 2 * time.Second, Usage: "connect timeout to turn server"},
-					&cli.StringFlag{Name: "username", Aliases: []string{"u"}, Required: true, Usage: "username for the turn server"},
-					&cli.StringFlag{Name: "password", Aliases: []string{"p"}, Required: true, Usage: "password for the turn server"},
+					&cli.StringFlag{Name: "username", Aliases: []string{"u"}, Usage: "username for the turn server. Not needed if the server does not require authentication"},
+					&cli.StringFlag{Name: "password", Aliases: []string{"p"}, Usage: "password for the turn server. Not needed if the server does not require authentication"},
 				},
 				Before: func(ctx *cli.Context) error {
 					if ctx.Bool("debug") {
@@ -272,8 +280,8 @@ func main() {
 					&cli.BoolFlag{Name: "tls", Value: false, Usage: "Use TLS/DTLS on connecting to the STUN or TURN server"},
 					&cli.StringFlag{Name: "protocol", Value: "udp", Usage: "protocol to use when connecting to the TURN server. Supported values: tcp and udp"},
 					&cli.DurationFlag{Name: "timeout", Value: 5 * time.Second, Usage: "connect timeout to turn server"},
-					&cli.StringFlag{Name: "username", Aliases: []string{"u"}, Required: true, Usage: "username for the turn server"},
-					&cli.StringFlag{Name: "password", Aliases: []string{"p"}, Required: true, Usage: "password for the turn server"},
+					&cli.StringFlag{Name: "username", Aliases: []string{"u"}, Usage: "username for the turn server. Not needed if the server does not require authentication"},
+					&cli.StringFlag{Name: "password", Aliases: []string{"p"}, Usage: "password for the turn server. Not needed if the server does not require authentication"},
 					&cli.StringFlag{Name: "listen", Aliases: []string{"l"}, Value: "127.0.0.1:1080", Usage: "Address and port to listen on"},
 					&cli.BoolFlag{Name: "drop-public", Aliases: []string{"x"}, Value: true, Usage: "Drop requests to public IPs. This is handy if the target can not connect to the internet and your browser want's to check TLS certificates via the connection."},
 				},
@@ -307,7 +315,7 @@ func main() {
 			},
 			{
 				Name:        "tcp-scanner",
-				Usage:       "Scans private IP ranges for snmp and dns ports",
+				Usage:       "Scans private IP ranges for http servers",
 				Description: "This command scans internal IPv4 ranges for http servers with the given ports.",
 				Flags: []cli.Flag{
 					&cli.BoolFlag{Name: "debug", Aliases: []string{"d"}, Value: false, Usage: "enable debug output"},
@@ -315,8 +323,8 @@ func main() {
 					&cli.BoolFlag{Name: "tls", Value: false, Usage: "Use TLS/DTLS on connecting to the STUN or TURN server"},
 					&cli.StringFlag{Name: "protocol", Value: "udp", Usage: "protocol to use when connecting to the TURN server. Supported values: tcp and udp"},
 					&cli.DurationFlag{Name: "timeout", Value: 5 * time.Second, Usage: "connect timeout to turn server"},
-					&cli.StringFlag{Name: "username", Aliases: []string{"u"}, Required: true, Usage: "username for the turn server"},
-					&cli.StringFlag{Name: "password", Aliases: []string{"p"}, Required: true, Usage: "password for the turn server"},
+					&cli.StringFlag{Name: "username", Aliases: []string{"u"}, Usage: "username for the turn server. Not needed if the server does not require authentication"},
+					&cli.StringFlag{Name: "password", Aliases: []string{"p"}, Usage: "password for the turn server. Not needed if the server does not require authentication"},
 					&cli.StringFlag{Name: "ports", Value: "80,443,8080,8081", Usage: "Ports to check"},
 					&cli.StringSliceFlag{Name: "ip", Usage: "Scan single IP instead of whole private range. If left empty all private ranges are scanned. Accepts single IPs or CIDR format."},
 				},
@@ -363,8 +371,8 @@ func main() {
 					&cli.BoolFlag{Name: "tls", Value: false, Usage: "Use TLS/DTLS on connecting to the STUN or TURN server"},
 					&cli.StringFlag{Name: "protocol", Value: "udp", Usage: "protocol to use when connecting to the TURN server. Supported values: tcp and udp"},
 					&cli.DurationFlag{Name: "timeout", Value: 5 * time.Second, Usage: "connect timeout to turn server"},
-					&cli.StringFlag{Name: "username", Aliases: []string{"u"}, Required: true, Usage: "username for the turn server"},
-					&cli.StringFlag{Name: "password", Aliases: []string{"p"}, Required: true, Usage: "password for the turn server"},
+					&cli.StringFlag{Name: "username", Aliases: []string{"u"}, Usage: "username for the turn server. Not needed if the server does not require authentication"},
+					&cli.StringFlag{Name: "password", Aliases: []string{"p"}, Usage: "password for the turn server. Not needed if the server does not require authentication"},
 					&cli.StringFlag{Name: "community-string", Value: "public", Usage: "SNMP community string to use for scanning"},
 					&cli.StringFlag{Name: "domain", Required: true, Usage: "domain name to resolve on internal DNS servers during scanning"},
 					&cli.StringSliceFlag{Name: "ip", Usage: "Scan single IP instead of whole private range. If left empty all private ranges are scanned. Accepts single IPs or CIDR format."},

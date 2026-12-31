@@ -12,5 +12,9 @@ func ResolveName(ctx context.Context, name string) ([]netip.Addr, error) {
 	if err != nil {
 		return []netip.Addr{}, err
 	}
-	return addr, err
+	// the resolver might return IPv4 addresses as IPv4-mapped IPv6 addresses
+	for i := range addr {
+		addr[i] = addr[i].Unmap()
+	}
+	return addr, nil
 }
